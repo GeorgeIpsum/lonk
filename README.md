@@ -24,6 +24,23 @@ set `LONK_DB` to override the path.
 | `GET /<id>/qr`      | SVG QR code for the short link                             |
 | `GET /<id>/status`  | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
 
+### Authentication
+
+Off by default, which suits localhost. Before exposing `lonkd`, set
+`LONK_OIDC_ISSUER` (and `LONK_PUBLIC_URL`) to require OAuth access tokens
+for creating links. Tokens must be bound to a key held by the client
+(DPoP), so a leaked token cannot be reused and a client is revoked at the
+issuer without redeploying anything. Links record their creator, and
+`GET /api/links` / `DELETE /api/links/<id>` let callers manage their own.
+
+```bash
+cd deploy/compose && cp .env.example .env   # set KC_BOOTSTRAP_ADMIN_PASSWORD
+docker compose up -d --build                # lonkd + Keycloak, auth on
+```
+
+See the [authentication guide](docs/guide/auth.md). The `lonk` CLI and the
+web UI cannot log in yet; that is the next piece of work.
+
 ### Custom response headers
 
 Headers stored on a link are attached to the **303 redirect response** —
@@ -131,5 +148,5 @@ worth picking up:
 - **[Frontend & tooling hygiene](plans/future/frontend-and-tooling-hygiene.md)**
   — client robustness and test-cleanup nits.
 - **[Untrusted-deployment hardening](plans/future/untrusted-multi-user-hardening.md)**
-  — SSRF/open-redirect/rate-limit/auth policy, needed only if lonk ever
+  — SSRF/open-redirect/rate-limit policy, needed only if lonk ever
   serves link creators you don't trust.

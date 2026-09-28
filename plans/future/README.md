@@ -16,5 +16,5 @@ trigger fires.
   lonk-client non-JSON guard, e2e temp-DB teardown, sync I/O note. Low
   priority.
 - **[untrusted-multi-user-hardening.md](untrusted-multi-user-hardening.md)**
-  — SSRF/open-redirect/rate-limit/auth policy. STRATEGIC; only if lonk ever
+  — SSRF/open-redirect/rate-limit policy. STRATEGIC; only if lonk ever
   serves untrusted link creators. Out of scope for self-hosted single-user.

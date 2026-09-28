@@ -35,5 +35,8 @@ your first short link.
   use cases, validation rules.
 - [Customizing the UI](customizing.md) — the bundled web UI, hot-reload
   development, and serving your own UI via `LONK_WEB_DIR`.
+- [Authentication](auth.md) — requiring OAuth tokens bound to a client
+  key (DPoP) for link creation, with Keycloak set up alongside; link
+  ownership, roles, revoking a client.
 - [Deployment](deployment.md) — running `lonkd` as a systemd service or
   launchd daemon, logs, exposure caveats, backups.
