@@ -6,9 +6,62 @@ use lonkd_auth::{Auth, AuthConfig, AuthState};
 use rocket::{Build, Rocket};
 use std::sync::Arc;
 
+/// Server settings that are not about auth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+  /// Largest metadata a link may carry, in bytes of compact JSON.
+  pub metadata_max_bytes: usize,
+  /// Query parameter name used for a link created with `"ref": true`.
+  pub ref_param: String,
+}
+
+impl Default for Settings {
+  fn default() -> Self {
+    Settings {
+      metadata_max_bytes: lonk_core::metadata::DEFAULT_MAX_METADATA_BYTES,
+      ref_param: lonk_core::metadata::DEFAULT_REF_PARAM.to_string(),
+    }
+  }
+}
+
+impl Settings {
+  pub fn from_env() -> Result<Self, String> {
+    Self::from_lookup(|name| std::env::var(name).ok())
+  }
+
+  pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+    let mut settings = Settings::default();
+    if let Some(raw) = get("LONK_METADATA_MAX_BYTES") {
+      let ceiling = lonk_core::metadata::MAX_METADATA_BYTES_CEILING;
+      settings.metadata_max_bytes = match raw.trim().parse::<usize>() {
+        Ok(n) if (2..=ceiling).contains(&n) => n,
+        _ => {
+          return Err(format!(
+            "LONK_METADATA_MAX_BYTES must be a number of bytes from 2 to {ceiling} (got {raw:?})"
+          ))
+        }
+      };
+    }
+    if let Some(name) = get("LONK_REF_PARAM") {
+      lonk_core::metadata::validate_ref_param(&name).map_err(|e| format!("LONK_REF_PARAM: {e}"))?;
+      settings.ref_param = name;
+    }
+    Ok(settings)
+  }
+}
+
 /// `auth: None` leaves the API open, exactly as before auth existed.
 /// Panics if the database cannot be opened or the issuer's keys cannot be loaded.
 pub fn rocket_app(db_path: &str, auth: Option<AuthConfig>) -> Rocket<Build> {
+  rocket_app_with(db_path, auth, Settings::default())
+}
+
+/// `rocket_app` with non-default settings.
+pub fn rocket_app_with(
+  db_path: &str,
+  auth: Option<AuthConfig>,
+  settings: Settings,
+) -> Rocket<Build> {
   let db = db::Db::open(db_path).expect("failed to open database");
   let auth = auth.map(|cfg| {
     Arc::new(AuthState::new(cfg).unwrap_or_else(|e| panic!("failed to set up auth: {e}")))
@@ -23,6 +76,7 @@ pub fn rocket_app(db_path: &str, auth: Option<AuthConfig>) -> Rocket<Build> {
   rocket
     .manage(db)
     .manage(Auth(auth))
+    .manage(settings)
     .manage(web_assets::web_source_from_env())
     .mount(
       "/",
@@ -30,6 +84,7 @@ pub fn rocket_app(db_path: &str, auth: Option<AuthConfig>) -> Rocket<Build> {
         routes::create_link,
         routes::list_links,
         routes::delete_link,
+        routes::get_link,
         routes::auth_metadata,
         routes::follow_link,
         routes::qr_svg,
@@ -48,4 +103,44 @@ fn binds_loopback_only(rocket: &Rocket<Build>) -> bool {
     .extract_inner::<std::net::IpAddr>("address")
     .map(|addr| addr.is_loopback())
     .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::Settings;
+
+  fn from(pairs: &'static [(&'static str, &'static str)]) -> Result<Settings, String> {
+    Settings::from_lookup(|name| {
+      pairs
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value.to_string())
+    })
+  }
+
+  #[test]
+  fn settings_default_and_override() {
+    assert_eq!(from(&[]).unwrap(), Settings::default());
+    assert_eq!(Settings::default().metadata_max_bytes, 16_384);
+    assert_eq!(Settings::default().ref_param, "lonk");
+    let set = from(&[
+      ("LONK_METADATA_MAX_BYTES", "524288"),
+      ("LONK_REF_PARAM", "via"),
+    ])
+    .unwrap();
+    assert_eq!(
+      (set.metadata_max_bytes, set.ref_param.as_str()),
+      (524_288, "via")
+    );
+  }
+
+  #[test]
+  fn settings_out_of_range_are_refused() {
+    for bad in ["524289", "0", "1", "-5", "lots", ""] {
+      let e = from(Box::leak(Box::new([("LONK_METADATA_MAX_BYTES", bad)]))).unwrap_err();
+      assert!(e.contains("LONK_METADATA_MAX_BYTES"), "{e}");
+    }
+    assert!(from(&[("LONK_REF_PARAM", "a b")]).is_err());
+    assert!(from(&[("LONK_REF_PARAM", "")]).is_err());
+  }
 }

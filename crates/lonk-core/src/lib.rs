@@ -3,6 +3,7 @@ use std::fmt;
 pub use url::Url;
 
 pub mod expiry;
+pub mod metadata;
 pub mod paths;
 pub mod types;
 

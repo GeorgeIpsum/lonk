@@ -8,9 +8,11 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, Db, ListFilter, Owner};
-use lonk_core::types::{CreateLinkReq, LinkResp, LinkSummary, StatusResp, ValidResp};
-use lonkd_auth::{Access, Auth, AuthError};
+use crate::db::{gen_slug, Db, Extras, ListFilter, Owner};
+use crate::Settings;
+use lonk_core::metadata::RefSetting;
+use lonk_core::types::{CreateLinkReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp};
+use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
 #[derive(Serialize)]
 #[serde(crate = "rocket::serde")]
@@ -90,6 +92,7 @@ impl<'r> rocket::response::Responder<'r, 'static> for RedirectWithHeaders {
 pub fn create_link(
   db: &State<Db>,
   auth: &State<Auth>,
+  settings: &State<Settings>,
   gate: Gate,
   body: Json<CreateLinkReq>,
 ) -> Result<status::Created<Json<LinkResp>>, ApiError> {
@@ -124,13 +127,54 @@ pub fn create_link(
     }
     None => None,
   };
+  let metadata_json = match &body.metadata {
+    // With auth off there is nobody who could be allowed to read it back.
+    Some(_) if access == Access::Open => {
+      return Err(api_error(
+        Status::BadRequest,
+        "metadata needs authentication to be on",
+      ))
+    }
+    Some(value) => Some(
+      lonk_core::metadata::validate_metadata(value, settings.metadata_max_bytes)
+        .map_err(|e| api_error(Status::BadRequest, &e))?,
+    ),
+    None => None,
+  };
+  let ref_param = match &body.ref_param {
+    Some(RefSetting::On(true)) => Some(settings.ref_param.clone()),
+    Some(RefSetting::Name(name)) => {
+      lonk_core::metadata::validate_ref_param(name)
+        .map_err(|e| api_error(Status::BadRequest, &e))?;
+      Some(name.clone())
+    }
+    Some(RefSetting::On(false)) | None => None,
+  };
+  if let Some(name) = &ref_param {
+    if lonk_core::metadata::has_query_param(&parsed, name) {
+      return Err(api_error(
+        Status::BadRequest,
+        &format!("the url already has a {name:?} query parameter; pick another ref name"),
+      ));
+    }
+  }
+  let extras = Extras {
+    expires_at,
+    metadata: metadata_json.as_deref(),
+    ref_param: ref_param.as_deref(),
+  };
+  // The slug is drawn before, and independently of, anything in the request.
   for _ in 0..8 {
     let id = gen_slug(7);
     if db
-      .insert(&id, parsed.as_str(), &headers_json, owner, expires_at)
+      .insert_with(&id, parsed.as_str(), &headers_json, owner, extras)
       .map_err(db_error)?
     {
       let resp = LinkResp {
+        metadata: metadata_json
+          .as_deref()
+          .and_then(|json| serde_json::from_str(json).ok()),
+        ref_param,
         expires_at: expires_at.map(lonk_core::expiry::format_utc),
         short_url: format!("/{id}"),
         qr_url: format!("/{id}/qr"),
@@ -172,9 +216,12 @@ impl<'r> FromParam<'r> for LinkId<'r> {
 #[rocket::get("/<id>")]
 pub fn follow_link(db: &State<Db>, id: LinkId<'_>) -> Result<RedirectWithHeaders, ApiError> {
   match db.get_link(id.0).map_err(db_error)? {
-    Some((url, headers)) => Ok(RedirectWithHeaders {
-      location: url,
-      headers,
+    Some(target) => Ok(RedirectWithHeaders {
+      location: match &target.ref_param {
+        Some(name) => lonk_core::metadata::with_ref(&target.url, name, id.0),
+        None => target.url,
+      },
+      headers: target.headers,
     }),
     None => Err(api_error(Status::NotFound, "no such link")),
   }
@@ -319,6 +366,47 @@ pub fn delete_link(
   }
   db.delete(id).map_err(db_error)?;
   Ok(Status::NoContent)
+}
+
+/// A lookup response; never to be stored by anything in between.
+pub struct NoStore<T>(pub T);
+
+impl<'r, T: rocket::response::Responder<'r, 'static>> rocket::response::Responder<'r, 'static>
+  for NoStore<T>
+{
+  fn respond_to(self, req: &'r rocket::Request<'_>) -> rocket::response::Result<'static> {
+    let mut res = self.0.respond_to(req)?;
+    res.set_raw_header("Cache-Control", "no-store");
+    Ok(res)
+  }
+}
+
+/// One link with its metadata: the only route that returns metadata after
+/// creation. For the link's owner, an admin, or (live links only) a caller
+/// with the `lonk-reader` role. Anyone else gets the same 404 as for a slug
+/// that does not exist, so the route cannot be used to test for one.
+/// Not available while auth is off: there is nobody to restrict it to.
+#[rocket::get("/api/links/<id>")]
+pub fn get_link(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Result<ReadAccess, AuthError>,
+  id: &str,
+) -> Result<NoStore<Json<LinkDetail>>, ApiError> {
+  let Access::Principal(who) = admit(gate.map(|read| read.0), auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  let Some(detail) = db.get_detail(id).map_err(db_error)? else {
+    return Err(not_found());
+  };
+  let manages = who.is_admin()
+    || (who.can_manage() && detail.link.owner_sub.as_deref() == Some(who.sub.as_str()));
+  // To a reader an expired link is gone, as it is to the public.
+  if manages || (who.is_reader() && !detail.link.expired) {
+    Ok(NoStore(Json(detail)))
+  } else {
+    Err(not_found())
+  }
 }
 
 /// RFC 9728 metadata telling clients which issuer to get tokens from.

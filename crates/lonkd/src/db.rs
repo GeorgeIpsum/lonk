@@ -1,4 +1,4 @@
-use lonk_core::types::LinkSummary;
+use lonk_core::types::{LinkDetail, LinkSummary};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Mutex;
@@ -43,6 +43,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 3 {
+    // 3: metadata (compact JSON object; NULL is none) and the name of the
+    // query parameter that carries the slug to the destination (NULL is off).
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN metadata TEXT;
+       ALTER TABLE links ADD COLUMN ref_param TEXT;
+       PRAGMA user_version = 3;
+       COMMIT;",
+    )?;
+  }
   Ok(())
 }
 
@@ -60,6 +71,25 @@ pub struct Managed {
   /// `None` if unowned.
   pub owner_sub: Option<String>,
   pub expired: bool,
+}
+
+/// What following a link needs. Deliberately without metadata: no public
+/// route ever reads that column.
+#[derive(Debug, PartialEq)]
+pub struct Target {
+  pub url: String,
+  pub headers: Vec<(String, String)>,
+  pub ref_param: Option<String>,
+}
+
+/// The optional parts of a new link.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Extras<'a> {
+  /// Unix seconds; `None` is never.
+  pub expires_at: Option<i64>,
+  /// Compact JSON, already validated.
+  pub metadata: Option<&'a str>,
+  pub ref_param: Option<&'a str>,
 }
 
 // Matches rows that still redirect; ?N is the current time.
@@ -96,21 +126,61 @@ impl Db {
     owner: Option<Owner<'_>>,
     expires_at: Option<i64>,
   ) -> rusqlite::Result<bool> {
+    let extras = Extras {
+      expires_at,
+      ..Extras::default()
+    };
+    self.insert_with(id, url, headers_json, owner, extras)
+  }
+
+  /// `insert`, with metadata and a ref parameter as well.
+  pub fn insert_with(
+    &self,
+    id: &str,
+    url: &str,
+    headers_json: &str,
+    owner: Option<Owner<'_>>,
+    extras: Extras<'_>,
+  ) -> rusqlite::Result<bool> {
     let conn = self.0.lock().unwrap();
     let n = conn.execute(
       "INSERT OR IGNORE INTO links
-         (id, url, created_at, headers, owner_sub, owner_client, expires_at)
-       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6)",
+         (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param)
+       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8)",
       rusqlite::params![
         id,
         url,
         headers_json,
         owner.map(|o| o.sub),
         owner.map(|o| o.client),
-        expires_at
+        extras.expires_at,
+        extras.metadata,
+        extras.ref_param
       ],
     )?;
     Ok(n == 1)
+  }
+
+  /// One link with its metadata, expired or not. The only query that reads
+  /// the metadata column.
+  pub fn get_detail(&self, id: &str) -> rusqlite::Result<Option<LinkDetail>> {
+    let conn = self.0.lock().unwrap();
+    let now = now();
+    conn
+      .query_row(
+        "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
+                metadata
+         FROM links WHERE id = ?1",
+        [id],
+        |row| {
+          let metadata: Option<String> = row.get(8)?;
+          Ok(LinkDetail {
+            link: summary(row, now)?,
+            metadata: metadata.and_then(|json| serde_json::from_str(&json).ok()),
+          })
+        },
+      )
+      .optional()
   }
 
   /// A link for managing (probing, deleting), whether or not it has expired.
@@ -145,24 +215,15 @@ impl Db {
     };
     let conn = self.0.lock().unwrap();
     let mut stmt = conn.prepare(
-      "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at FROM links
+      "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param
+       FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
        ORDER BY rowid DESC LIMIT ?3",
     )?;
     let now = now();
     let rows = stmt.query_map(rusqlite::params![owner, before, limit], |row| {
-      let expires_at: Option<i64> = row.get(6)?;
-      Ok(LinkSummary {
-        id: row.get(0)?,
-        url: row.get(1)?,
-        created_at: row.get(2)?,
-        headers: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
-        owner_sub: row.get(4)?,
-        owner_client: row.get(5)?,
-        expires_at: expires_at.map(lonk_core::expiry::format_utc),
-        expired: expires_at.is_some_and(|at| at <= now),
-      })
+      summary(row, now)
     })?;
     rows.collect()
   }
@@ -185,23 +246,43 @@ impl Db {
       .optional()
   }
 
-  /// Destination and response headers of a link that still redirects.
-  pub fn get_link(&self, id: &str) -> rusqlite::Result<Option<(String, Vec<(String, String)>)>> {
+  /// What following a link that still redirects needs.
+  pub fn get_link(&self, id: &str) -> rusqlite::Result<Option<Target>> {
     let conn = self.0.lock().unwrap();
-    let row = conn
+    conn
       .query_row(
         concat!(
-          "SELECT url, headers FROM links WHERE id = ?1 AND ",
+          "SELECT url, headers, ref_param FROM links WHERE id = ?1 AND ",
           live!(2)
         ),
         rusqlite::params![id, now()],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        |row| {
+          Ok(Target {
+            url: row.get(0)?,
+            headers: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+            ref_param: row.get(2)?,
+          })
+        },
       )
-      .optional()?;
-    Ok(
-      row.map(|(url, headers_json)| (url, serde_json::from_str(&headers_json).unwrap_or_default())),
-    )
+      .optional()
   }
+}
+
+/// A row selected as `id, url, created_at, headers, owner_sub, owner_client,
+/// expires_at, ref_param`.
+fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
+  let expires_at: Option<i64> = row.get(6)?;
+  Ok(LinkSummary {
+    id: row.get(0)?,
+    url: row.get(1)?,
+    created_at: row.get(2)?,
+    headers: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+    owner_sub: row.get(4)?,
+    owner_client: row.get(5)?,
+    expires_at: expires_at.map(lonk_core::expiry::format_utc),
+    expired: expires_at.is_some_and(|at| at <= now),
+    ref_param: row.get(7)?,
+  })
 }
 
 const SLUG_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -265,10 +346,11 @@ mod tests {
     assert!(db
       .insert("abc1234", "https://example.com/", headers, None, None)
       .unwrap());
-    let (url, parsed) = db.get_link("abc1234").unwrap().unwrap();
-    assert_eq!(url, "https://example.com/");
+    let target = db.get_link("abc1234").unwrap().unwrap();
+    assert_eq!(target.url, "https://example.com/");
+    assert_eq!(target.ref_param, None);
     assert_eq!(
-      parsed,
+      target.headers,
       vec![
         ("Set-Cookie".to_string(), "a=1".to_string()),
         ("Set-Cookie".to_string(), "b=2".to_string()),
@@ -324,7 +406,7 @@ mod tests {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-      assert_eq!(version, 2);
+      assert_eq!(version, 3);
     }
     let db = Db::open(path).unwrap();
     assert!(db
@@ -454,6 +536,35 @@ mod tests {
     // again while the row exists.
     assert!(!db.insert("past001", url, "[]", None, None).unwrap());
     assert!(db.delete("past001").unwrap());
+  }
+
+  #[test]
+  fn metadata_and_ref_are_stored_and_only_detail_returns_metadata() {
+    let db = Db::open(":memory:").unwrap();
+    let extras = Extras {
+      expires_at: Some(now() - 1),
+      metadata: Some(r#"{"order":7}"#),
+      ref_param: Some("src"),
+    };
+    db.insert_with("m000001", "https://a.example/", "[]", Some(ALICE), extras)
+      .unwrap();
+    db.insert("p000001", "https://a.example/", "[]", Some(ALICE), None)
+      .unwrap();
+
+    // Expired links are still looked up; the route decides who sees them.
+    let detail = db.get_detail("m000001").unwrap().unwrap();
+    assert_eq!(detail.metadata, Some(serde_json::json!({"order": 7})));
+    assert_eq!(detail.link.ref_param.as_deref(), Some("src"));
+    assert_eq!(detail.link.owner_sub.as_deref(), Some("sub-alice"));
+    assert!(detail.link.expired);
+
+    let plain = db.get_detail("p000001").unwrap().unwrap();
+    assert_eq!((plain.metadata, plain.link.ref_param), (None, None));
+    assert_eq!(db.get_detail("nope").unwrap(), None);
+
+    let rows = db.list(ListFilter::All, None, 10).unwrap();
+    assert_eq!(rows[1].ref_param.as_deref(), Some("src"));
+    assert!(!serde_json::to_string(&rows).unwrap().contains("order"));
   }
 
   #[test]
