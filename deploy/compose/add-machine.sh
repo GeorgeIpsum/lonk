@@ -54,9 +54,13 @@ kc() {
 }
 
 # Log in with the bootstrap admin, using the credentials already in the container.
-docker compose exec -T keycloak sh -c '/opt/keycloak/bin/kcadm.sh config credentials \
+if ! out=$(docker compose exec -T keycloak sh -c '/opt/keycloak/bin/kcadm.sh config credentials \
   --config /tmp/lonk-kcadm.config --server http://localhost:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' >/dev/null
+  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' 2>&1); then
+  echo "$out" >&2
+  echo "add-machine: could not log in to Keycloak as the bootstrap admin" >&2
+  exit 1
+fi
 
 kc create clients -r lonk -f - >/dev/null <<JSON
 {
