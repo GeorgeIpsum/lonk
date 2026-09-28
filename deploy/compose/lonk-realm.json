@@ -32,6 +32,7 @@
       ],
       "attributes": {
         "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+",
         "dpop.bound.access.tokens": "true"
       },
       "protocolMappers": [
