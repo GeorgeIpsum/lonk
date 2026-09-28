@@ -48,6 +48,10 @@ lonk list                                                   # links you created
 lonk rm Ab3dEf9
 ```
 
+Machines that already have TLS client certificates can use those instead
+(`lonk login --client-id <id> --cert … --key …`); `compose.mtls.yml` adds a
+Caddy front that verifies them.
+
 See the [authentication guide](docs/guide/auth.md). The web UI and
 interactive login for people are not built yet.
 

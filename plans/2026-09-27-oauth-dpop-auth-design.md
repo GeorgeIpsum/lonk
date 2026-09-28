@@ -1,7 +1,7 @@
 # Design: OAuth 2.0 auth with DPoP / mTLS sender-constrained tokens
 
 Date: 2026-09-27
-Status: approved; phases 1 and 2 built (see "As built" at the end)
+Status: approved; phases 1 to 3 built (see "As built" at the end)
 
 ## Goal
 
@@ -364,3 +364,35 @@ registered as an inline JWKS) and a DPoP proof on the token request:
 - **Verified** against Keycloak 26.4 through the compose stack: `keygen`,
   `add-machine.sh`, `login`, create, `list`, `status`, `rm`, and refusal of
   a new token after `rm-machine.sh`.
+
+## As built: phase 3 differences from the text above
+
+- **Proxy header only.** `lonkd` takes the client certificate from the
+  header named by `LONK_MTLS_CERT_HEADER`. Terminating TLS in `lonkd`
+  itself (Rocket's `mtls` feature) was not built: the shipped setup puts
+  Caddy in front, and a second, untested path through the same check was
+  not worth carrying.
+- **Caddy, with Keycloak's `haproxy` lookup provider.** Caddy forwards the
+  leaf certificate as base64 DER (`certificate_der_base64`), which is the
+  format that provider reads. Flags:
+  `--spi-x509cert-lookup--provider=haproxy` and
+  `--spi-x509cert-lookup--haproxy--ssl-client-cert=SSL_CLIENT_CERT`.
+- **Client matching.** `add-machine.sh <name> --mtls` registers a
+  `client-x509` client matching subject `CN=<name>` exactly, with
+  certificate-bound access tokens on. There is no `--mtls <subject-dn>`
+  argument; `issue-client-cert.sh <name>` issues the matching certificate.
+- **Both bindings.** A token carrying `cnf.jkt` and `cnf["x5t#S256"]` must
+  pass both checks.
+- **Metadata.** `tls_client_certificate_bound_access_tokens` is true, and
+  `dpop_bound_access_tokens_required` false, exactly when the header is
+  configured.
+- **CLI.** `lonk setup --cacert` (trust a private CA for the profile) was
+  added alongside `lonk login --cert --key`; without it the CLI could not
+  reach a stack with a private CA at all.
+- **Plain-HTTP ports are unpublished** by the overlay (`ports: !reset []`,
+  needs Compose 2.24+), so the trusted header cannot be reached around
+  Caddy.
+- **Verified** on Keycloak 26.4 through Caddy: `smoke-test-mtls.mjs` (14
+  checks), `smoke-test.mjs` over HTTPS (28 checks), and the CLI by hand for
+  both a DPoP and a certificate login, including a wrong certificate and a
+  certificate/key mismatch.

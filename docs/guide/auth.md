@@ -18,13 +18,17 @@ so that there is no shared secret to leak and rotate.
   ([DPoP, RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). Each request
   carries a fresh, single-use proof signed with that key. A token copied out
   of a log or a proxy is useless without the key.
+- Alternatively a token can be bound to the client's TLS certificate
+  ([RFC 8705](https://www.rfc-editor.org/rfc/rfc8705)), for environments
+  that already issue client certificates. See
+  [Client certificates](#client-certificates-mtls).
 - Every link records who created it. Callers manage only their own links;
   admins manage all of them.
 
 > **Status.** The server and the `lonk` CLI are complete for machine
-> clients. The bundled web UI cannot log in yet, so with auth on it can
-> follow links but not create them, and the CLI has no interactive login
-> for people. Certificate-bound tokens (mTLS) are not accepted yet either.
+> clients, with either kind of token. The bundled web UI cannot log in yet,
+> so with auth on it can follow links but not create them, and the CLI has
+> no interactive login for people.
 
 ## What changes when auth is on
 
@@ -121,6 +125,74 @@ Both scripts log in to Keycloak with the bootstrap admin credentials from
 `.env`. If you replace that account, register clients from the admin
 console instead; the settings to copy are in `add-machine.sh`.
 
+## Client certificates (mTLS)
+
+A machine can authenticate with a TLS client certificate instead of a DPoP
+key. Keycloak then binds its tokens to that certificate, and `lonkd`
+accepts a token only on a connection that presented the same certificate.
+
+`lonkd` does not terminate TLS for this. A reverse proxy does: it verifies
+the client certificate against your CA and forwards it to `lonkd` and to
+Keycloak in a request header. The repo ships this as a Compose overlay
+using [Caddy](https://caddyserver.com/).
+
+```bash
+cd deploy/compose
+./make-certs.sh                                   # private CA + server certificate, in certs/
+echo 'COMPOSE_FILE=compose.yml:compose.mtls.yml' >> .env
+docker compose up -d --build
+```
+
+With the overlay, Keycloak is at <https://localhost:8443> and `lonkd` at
+<https://localhost:8444>, both behind Caddy; the plain-HTTP ports are no
+longer published. Set `KEYCLOAK_URL` and `LONK_PUBLIC_URL` in `.env` if you
+use other addresses, and pass extra host names to `make-certs.sh` so the
+server certificate covers them. Clients must trust `certs/ca.pem`.
+
+Register a machine and log it in:
+
+```bash
+./issue-client-cert.sh build-server      # certs/clients/build-server.pem and .key
+./add-machine.sh build-server --mtls     # Keycloak client matching subject CN=build-server
+
+# on the machine, with the certificate, its key and ca.pem copied over
+lonk setup https://localhost:8444 --cacert ca.pem
+lonk login --client-id build-server --cert build-server.pem --key build-server.key
+lonk https://example.com/some/long/url
+```
+
+`node smoke-test-mtls.mjs` checks the overlay end to end, including that a
+token is refused without its certificate, with another valid certificate,
+and with a forged certificate header. DPoP machines keep working through
+the same proxy; to run the first smoke test against the overlay, give it
+the HTTPS addresses and the CA:
+
+```bash
+KEYCLOAK_URL=https://localhost:8443 LONK_PUBLIC_URL=https://localhost:8444 \
+  NODE_EXTRA_CA_CERTS=certs/ca.pem node smoke-test.mjs
+```
+
+Things to know:
+
+- **The CA is the identity provider here.** Keycloak matches a machine by
+  certificate subject, so anyone holding `certs/ca.key` can mint a
+  certificate for any registered machine. Guard it accordingly.
+  `rm-machine.sh` cuts a machine off regardless of its certificate.
+- **The header is trusted.** `LONK_MTLS_CERT_HEADER` names the header
+  `lonkd` reads the certificate from. Set it only when nothing but your
+  proxy can reach `lonkd`, and the proxy overwrites the header on every
+  request (the shipped `Caddyfile` does: without a verified certificate the
+  value is empty). While it is unset, certificate-bound tokens are refused.
+- **No proof, no replay protection of its own.** A certificate-bound token
+  is sent as `Authorization: Bearer <token>` with no `DPoP` header. What
+  makes it useless elsewhere is the TLS connection.
+- **Other proxies.** `lonkd` reads the forwarded certificate as base64 DER
+  (Caddy, HAProxy), as an RFC 9440 `Client-Cert` value, or as PEM, either
+  URL-encoded (nginx) or with spaces for line breaks (Apache). Keycloak
+  needs its matching `x509cert-lookup` provider; the overlay uses
+  `haproxy`, which reads the base64 DER that Caddy sends.
+- A token carrying both bindings must satisfy both.
+
 ## Calling the API
 
 The `lonk` CLI does all of this for you. For your own client, there are
@@ -209,6 +281,7 @@ delete them.
 | `LONK_OIDC_AUDIENCE` | Value the token's `aud` must contain. | `lonk-api` |
 | `LONK_OIDC_JWKS_URL` | Where to fetch the issuer's signing keys, when the issuer URL is not reachable from `lonkd` itself (as inside Compose). | discovered from the issuer |
 | `LONK_OIDC_ROLES_CLAIM` | Claim holding role names. Dots walk into nested objects, e.g. `realm_access.roles`. | `roles` |
+| `LONK_MTLS_CERT_HEADER` | Request header in which your reverse proxy forwards the verified TLS client certificate. Setting it lets `lonkd` accept certificate-bound tokens; see [Client certificates](#client-certificates-mtls) for when that is safe. | unset (certificate-bound tokens refused) |
 | `LONK_OIDC_WEB_CLIENT_ID` | Client id advertised to the web UI in the metadata. | `lonk-web` |
 | `LONK_OIDC_CLI_CLIENT_ID` | Client id advertised to the CLI in the metadata. | `lonk-cli` |
 
@@ -227,6 +300,10 @@ The Compose file is a starting point, not a production deployment:
 - It runs Keycloak with `start-dev`: plain HTTP and an embedded database.
   For real use run Keycloak in production mode behind HTTPS with an
   external database, following Keycloak's own server guides.
+- The mTLS overlay adds HTTPS through Caddy with a private CA from
+  `make-certs.sh`, which is right for a lab and for machine-only use. For
+  anything public, give Caddy real host names and let it obtain public
+  certificates, keeping the private CA for client certificates only.
 - Serve `lonkd` over HTTPS too, and set `KEYCLOAK_URL` and
   `LONK_PUBLIC_URL` in `.env` to the public `https://` addresses. Tokens
   carry the first as their issuer and proofs are checked against the
@@ -242,7 +319,8 @@ provider whose access tokens are JWTs that:
 
 - are signed with `RS256`, `PS256`, `ES256` or `EdDSA` by a key in its JWKS;
 - contain your `LONK_OIDC_AUDIENCE` in `aud`;
-- are DPoP-bound (carry `cnf.jkt`);
+- are DPoP-bound (carry `cnf.jkt`) or certificate-bound (carry
+  `cnf["x5t#S256"]`);
 - list `lonk-user` or `lonk-admin` in the roles claim.
 
 In Keycloak that is two protocol mappers per client (an audience mapper and
