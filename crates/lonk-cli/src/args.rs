@@ -58,7 +58,7 @@ pub enum Cmd {
   },
   /// Log in to a server that requires authentication
   Login {
-    /// Machine client to log in as, as registered with the token issuer
+    /// Log in as this machine client instead of as yourself in a browser
     #[arg(long = "client-id", value_name = "ID")]
     client_id: Option<String>,
     /// Log in with this TLS client certificate (PEM) instead of the profile's key

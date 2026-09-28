@@ -217,15 +217,28 @@ fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, Box<ureq::Error>> {
     .map_err(|e| Box::new(ureq::Error::from(e)))
 }
 
-/// The issuer a lonk server wants tokens from. `Ok(None)` if the server has
-/// auth off.
-pub fn discover_issuer(agent: &ureq::Agent, base: &str) -> Result<Option<String>, String> {
+/// What a lonk server says about logging in to it.
+pub struct Discovery {
+  /// The issuer it wants tokens from.
+  pub issuer: String,
+  /// The public client interactive logins should use, if it names one.
+  pub cli_client_id: Option<String>,
+}
+
+/// `Ok(None)` if the server has auth off.
+pub fn discover(agent: &ureq::Agent, base: &str) -> Result<Option<Discovery>, String> {
   let url = format!("{base}{METADATA_PATH}");
   match get_json(agent, &url) {
-    Ok(meta) => meta["authorization_servers"][0]
-      .as_str()
-      .map(|s| Some(s.trim_end_matches('/').to_string()))
-      .ok_or_else(|| format!("{url} names no authorization server")),
+    Ok(meta) => {
+      let issuer = meta["authorization_servers"][0]
+        .as_str()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .ok_or_else(|| format!("{url} names no authorization server"))?;
+      Ok(Some(Discovery {
+        issuer,
+        cli_client_id: meta["lonk_cli_client_id"].as_str().map(str::to_string),
+      }))
+    }
     Err(e) => match *e {
       ureq::Error::Status(404, _) => Ok(None),
       ureq::Error::Status(code, _) => Err(format!("{url}: server returned {code}")),
@@ -234,13 +247,14 @@ pub fn discover_issuer(agent: &ureq::Agent, base: &str) -> Result<Option<String>
   }
 }
 
-fn discover_token_endpoint(agent: &ureq::Agent, issuer: &str) -> Result<String, String> {
+/// One named endpoint from the issuer's OpenID Connect discovery document.
+fn issuer_endpoint(agent: &ureq::Agent, issuer: &str, name: &str) -> Result<String, String> {
   let url = format!("{issuer}/.well-known/openid-configuration");
   let doc = get_json(agent, &url).map_err(|e| format!("cannot read {url}: {e}"))?;
-  doc["token_endpoint"]
+  doc[name]
     .as_str()
     .map(str::to_string)
-    .ok_or_else(|| format!("{url} has no token_endpoint"))
+    .ok_or_else(|| format!("{url} has no {name}"))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -251,6 +265,9 @@ struct TokenCache {
   access_token: String,
   /// Unix seconds.
   expires_at: u64,
+  /// Interactive logins only: what new access tokens are obtained with.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  refresh_token: Option<String>,
 }
 
 /// How a session proves it holds its token.
@@ -261,18 +278,43 @@ enum Proof {
   Certificate,
 }
 
+/// How a session gets a new access token when the cached one runs out.
+#[derive(Clone, Copy, PartialEq)]
+enum Renewal {
+  /// A machine: ask again with its own credentials.
+  ClientCredentials,
+  /// A person: use the refresh token from their login.
+  RefreshToken,
+}
+
+/// A token-endpoint failure: the OAuth error code, if the issuer gave one,
+/// and something to show the user.
+struct TokenError {
+  code: Option<String>,
+  message: String,
+}
+
+/// The page and code a person confirms a device login with.
+pub struct DevicePrompt {
+  pub verification_uri: String,
+  /// The same page with the code already filled in, when the issuer offers it.
+  pub verification_uri_complete: Option<String>,
+  pub user_code: String,
+}
+
 /// A logged-in profile: everything needed to authenticate requests.
 pub struct Session {
   profile: String,
   client_id: String,
   issuer: String,
   proof: Proof,
+  renewal: Renewal,
   agent: ureq::Agent,
 }
 
 impl Session {
-  /// A session proving possession with the profile's key. Fails if the
-  /// profile has none.
+  /// A machine session proving possession with the profile's key. Fails if
+  /// the profile has none.
   pub fn with_key(
     profile: &str,
     client_id: &str,
@@ -287,27 +329,169 @@ impl Session {
       client_id,
       issuer,
       Proof::Key(key),
+      Renewal::ClientCredentials,
       agent,
     ))
   }
 
-  /// A session whose `agent` presents a TLS client certificate.
+  /// A machine session whose `agent` presents a TLS client certificate.
   pub fn with_certificate(
     profile: &str,
     client_id: &str,
     issuer: &str,
     agent: ureq::Agent,
   ) -> Self {
-    Self::new(profile, client_id, issuer, Proof::Certificate, agent)
+    Self::new(
+      profile,
+      client_id,
+      issuer,
+      Proof::Certificate,
+      Renewal::ClientCredentials,
+      agent,
+    )
   }
 
-  fn new(profile: &str, client_id: &str, issuer: &str, proof: Proof, agent: ureq::Agent) -> Self {
+  /// A person's session from an earlier `device_login`.
+  pub fn interactive(
+    profile: &str,
+    client_id: &str,
+    issuer: &str,
+    agent: ureq::Agent,
+  ) -> Result<Self, String> {
+    let key = Key::load(profile)?
+      .ok_or_else(|| format!("profile '{profile}' has lost its key; run: lonk login"))?;
+    Ok(Self::new(
+      profile,
+      client_id,
+      issuer,
+      Proof::Key(key),
+      Renewal::RefreshToken,
+      agent,
+    ))
+  }
+
+  fn new(
+    profile: &str,
+    client_id: &str,
+    issuer: &str,
+    proof: Proof,
+    renewal: Renewal,
+    agent: ureq::Agent,
+  ) -> Self {
     Session {
       profile: profile.to_string(),
       client_id: client_id.to_string(),
       issuer: issuer.trim_end_matches('/').to_string(),
       proof,
+      renewal,
       agent,
+    }
+  }
+
+  /// Log a person in with the device authorization grant (RFC 8628): show
+  /// them a page and a code via `prompt`, then wait for them to confirm it
+  /// in a browser. The profile's key is created if it has none; the tokens
+  /// are bound to it.
+  pub fn device_login(
+    profile: &str,
+    client_id: &str,
+    issuer: &str,
+    agent: ureq::Agent,
+    prompt: impl FnOnce(&DevicePrompt),
+  ) -> Result<Self, String> {
+    let key = match Key::load(profile)? {
+      Some(key) => key,
+      None => {
+        let key = Key::generate();
+        key.save(profile)?;
+        key
+      }
+    };
+    let session = Self::new(
+      profile,
+      client_id,
+      issuer,
+      Proof::Key(key),
+      Renewal::RefreshToken,
+      agent,
+    );
+    let issuer = &session.issuer;
+    let device_endpoint = issuer_endpoint(&session.agent, issuer, "device_authorization_endpoint")
+      .map_err(|e| format!("{e} (the issuer does not offer device login)"))?;
+    let token_endpoint = issuer_endpoint(&session.agent, issuer, "token_endpoint")?;
+
+    let start: Value = session
+      .agent
+      .post(&device_endpoint)
+      // offline_access: a refresh token that outlives the browser session,
+      // so the login lasts until it is revoked or goes unused for too long.
+      .send_form(&[("client_id", client_id), ("scope", "openid offline_access")])
+      .map_err(|e| match e {
+        ureq::Error::Status(code, resp) => {
+          let body: Value = resp.into_json().unwrap_or(Value::Null);
+          format!(
+            "the issuer refused to start a login for client '{client_id}': {}",
+            body["error_description"]
+              .as_str()
+              .or(body["error"].as_str())
+              .map(str::to_string)
+              .unwrap_or_else(|| format!("status {code}"))
+          )
+        }
+        other => format!("cannot reach the issuer: {other}"),
+      })?
+      .into_json()
+      .map_err(|e| format!("bad device authorization response: {e}"))?;
+    let text = |name: &str| start[name].as_str().map(str::to_string);
+    let device_code =
+      text("device_code").ok_or("device authorization response has no device_code")?;
+    prompt(&DevicePrompt {
+      verification_uri: text("verification_uri")
+        .ok_or("device authorization response has no verification_uri")?,
+      verification_uri_complete: text("verification_uri_complete"),
+      user_code: text("user_code").ok_or("device authorization response has no user_code")?,
+    });
+
+    let mut interval = start["interval"].as_u64().unwrap_or(5);
+    let deadline = now() + start["expires_in"].as_u64().unwrap_or(600);
+    loop {
+      std::thread::sleep(std::time::Duration::from_secs(interval));
+      if now() > deadline {
+        return Err(
+          "the login code expired before it was confirmed; run `lonk login` again".into(),
+        );
+      }
+      let form = [
+        ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ("device_code", device_code.as_str()),
+        ("client_id", client_id),
+      ];
+      match session.token_request(&token_endpoint, &|| {
+        form
+          .iter()
+          .map(|(k, v)| (k.to_string(), v.to_string()))
+          .collect()
+      }) {
+        Ok(body) => {
+          let cache = session.accept(&token_endpoint, &body, None)?;
+          if cache.refresh_token.is_none() {
+            return Err("the issuer gave no refresh token, so the login could not be kept".into());
+          }
+          session.store(&cache)?;
+          return Ok(session);
+        }
+        Err(e) => match e.code.as_deref() {
+          Some("authorization_pending") => {}
+          Some("slow_down") => interval += 5,
+          Some("access_denied") => return Err("the login was denied in the browser".into()),
+          Some("expired_token") => {
+            return Err(
+              "the login code expired before it was confirmed; run `lonk login` again".into(),
+            )
+          }
+          _ => return Err(e.message),
+        },
+      }
     }
   }
 
@@ -323,43 +507,44 @@ impl Session {
     (cache.issuer == self.issuer && cache.client_id == self.client_id).then_some(cache)
   }
 
-  /// Drop the cached token, so the next request fetches a new one.
-  pub fn forget_token(&self) {
-    forget_token(&self.profile);
+  fn store(&self, cache: &TokenCache) -> Result<(), String> {
+    let json = serde_json::to_vec(cache).map_err(|e| e.to_string())?;
+    write_private(&token_path(&self.profile)?, &json)
   }
 
-  fn request_token(
+  /// Make the next request get a new access token. A person's refresh token
+  /// is kept: forgetting it would log them out.
+  pub fn forget_token(&self) {
+    match (self.renewal, self.cached()) {
+      (Renewal::RefreshToken, Some(mut cache)) if cache.refresh_token.is_some() => {
+        cache.expires_at = 0;
+        let _ = self.store(&cache);
+      }
+      _ => forget_token(&self.profile),
+    }
+  }
+
+  /// POST `form()` to the token endpoint, with a DPoP proof when this
+  /// session has a key. `form` is called per attempt because a client
+  /// assertion may only be used once.
+  fn token_request(
     &self,
     endpoint: &str,
-    nonce: Option<&str>,
-  ) -> Result<ureq::Response, Box<ureq::Error>> {
-    let request = self.agent.post(endpoint);
-    match &self.proof {
-      // private_key_jwt client authentication plus a DPoP proof.
-      Proof::Key(key) => request
-        .set("DPoP", &key.proof("POST", endpoint, None, nonce))
-        .send_form(&[
-          ("grant_type", "client_credentials"),
-          (
-            "client_assertion_type",
-            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-          ),
-          (
-            "client_assertion",
-            &key.client_assertion(&self.client_id, &self.issuer),
-          ),
-        ]),
-      // tls_client_auth: the certificate on the connection is the credential.
-      Proof::Certificate => request.send_form(&[
-        ("grant_type", "client_credentials"),
-        ("client_id", &self.client_id),
-      ]),
-    }
-    .map_err(Box::new)
-  }
-
-  fn fetch_token(&self, endpoint: &str) -> Result<TokenCache, String> {
-    let mut result = self.request_token(endpoint, None);
+    form: &dyn Fn() -> Vec<(String, String)>,
+  ) -> Result<Value, TokenError> {
+    let send = |nonce: Option<&str>| {
+      let mut request = self.agent.post(endpoint);
+      if let Proof::Key(key) = &self.proof {
+        request = request.set("DPoP", &key.proof("POST", endpoint, None, nonce));
+      }
+      let fields = form();
+      let fields: Vec<(&str, &str)> = fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+      request.send_form(&fields).map_err(Box::new)
+    };
+    let mut result = send(None);
     // An issuer may demand a server-chosen nonce in the proof: retry once with it.
     let nonce = match &result {
       Err(e) => match e.as_ref() {
@@ -369,28 +554,43 @@ impl Session {
       Ok(_) => None,
     };
     if let Some(nonce) = nonce {
-      result = self.request_token(endpoint, Some(&nonce));
+      result = send(Some(&nonce));
     }
-    let body: Value = match result {
-      Ok(resp) => resp
-        .into_json()
-        .map_err(|e| format!("bad token response: {e}"))?,
+    match result {
+      Ok(resp) => resp.into_json().map_err(|e| TokenError {
+        code: None,
+        message: format!("bad token response: {e}"),
+      }),
       Err(e) => match *e {
-        ureq::Error::Status(code, resp) => {
+        ureq::Error::Status(status, resp) => {
           let body: Value = resp.into_json().unwrap_or(Value::Null);
+          let code = body["error"].as_str().map(str::to_string);
           let reason = body["error_description"]
             .as_str()
-            .or(body["error"].as_str())
             .map(str::to_string)
-            .unwrap_or_else(|| format!("status {code}"));
-          return Err(format!(
-            "the issuer refused client '{}': {reason}",
-            self.client_id
-          ));
+            .or_else(|| code.clone())
+            .unwrap_or_else(|| format!("status {status}"));
+          Err(TokenError {
+            code,
+            message: format!("the issuer refused client '{}': {reason}", self.client_id),
+          })
         }
-        other => return Err(format!("cannot reach the issuer: {other}")),
+        other => Err(TokenError {
+          code: None,
+          message: format!("cannot reach the issuer: {other}"),
+        }),
       },
-    };
+    }
+  }
+
+  /// Turn a token response into a cache entry, refusing a token that is not
+  /// bound the way this session can prove.
+  fn accept(
+    &self,
+    endpoint: &str,
+    body: &Value,
+    previous_refresh: Option<String>,
+  ) -> Result<TokenCache, String> {
     let access_token = body["access_token"]
       .as_str()
       .ok_or("token response has no access_token")?;
@@ -431,6 +631,11 @@ impl Session {
       token_endpoint: endpoint.to_string(),
       access_token: access_token.to_string(),
       expires_at: now() + body["expires_in"].as_u64().unwrap_or(60),
+      // The issuer may rotate the refresh token or leave it as it was.
+      refresh_token: body["refresh_token"]
+        .as_str()
+        .map(str::to_string)
+        .or(previous_refresh),
     })
   }
 
@@ -442,13 +647,70 @@ impl Session {
         return Ok(cache.access_token.clone());
       }
     }
-    let endpoint = match cached {
-      Some(cache) => cache.token_endpoint,
-      None => discover_token_endpoint(&self.agent, &self.issuer)?,
+    let fresh = match self.renewal {
+      Renewal::ClientCredentials => {
+        let endpoint = match cached {
+          Some(cache) => cache.token_endpoint,
+          None => issuer_endpoint(&self.agent, &self.issuer, "token_endpoint")?,
+        };
+        let form = || -> Vec<(String, String)> {
+          let mut fields = vec![("grant_type".to_string(), "client_credentials".to_string())];
+          match &self.proof {
+            // private_key_jwt client authentication.
+            Proof::Key(key) => {
+              fields.push((
+                "client_assertion_type".into(),
+                "urn:ietf:params:oauth:client-assertion-type:jwt-bearer".into(),
+              ));
+              fields.push((
+                "client_assertion".into(),
+                key.client_assertion(&self.client_id, &self.issuer),
+              ));
+            }
+            // tls_client_auth: the certificate on the connection is the credential.
+            Proof::Certificate => fields.push(("client_id".into(), self.client_id.clone())),
+          }
+          fields
+        };
+        let body = self
+          .token_request(&endpoint, &form)
+          .map_err(|e| e.message)?;
+        self.accept(&endpoint, &body, None)?
+      }
+      Renewal::RefreshToken => {
+        let expired = || {
+          format!(
+            "the login for profile '{}' has ended; run: lonk login",
+            self.profile
+          )
+        };
+        let Some(TokenCache {
+          token_endpoint,
+          refresh_token: Some(refresh_token),
+          ..
+        }) = cached
+        else {
+          return Err(expired());
+        };
+        let form = || {
+          vec![
+            ("grant_type".to_string(), "refresh_token".to_string()),
+            ("refresh_token".to_string(), refresh_token.clone()),
+            ("client_id".to_string(), self.client_id.clone()),
+          ]
+        };
+        match self.token_request(&token_endpoint, &form) {
+          Ok(body) => self.accept(&token_endpoint, &body, Some(refresh_token.clone()))?,
+          // The refresh token was revoked, expired, or the user was disabled.
+          Err(e) if e.code.as_deref() == Some("invalid_grant") => {
+            forget_token(&self.profile);
+            return Err(expired());
+          }
+          Err(e) => return Err(e.message),
+        }
+      }
     };
-    let fresh = self.fetch_token(&endpoint)?;
-    let json = serde_json::to_vec(&fresh).map_err(|e| e.to_string())?;
-    write_private(&token_path(&self.profile)?, &json)?;
+    self.store(&fresh)?;
     Ok(fresh.access_token)
   }
 

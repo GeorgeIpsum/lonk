@@ -306,8 +306,8 @@ struct Target {
   session: Option<auth::Session>,
 }
 
-const LOGIN_HINT: &str =
-  "this server requires login: run `lonk keygen`, then `lonk login --client-id <id>`";
+const LOGIN_HINT: &str = "this server requires login: run `lonk login` \
+   (machines: `lonk keygen`, then `lonk login --client-id <id>`)";
 
 /// Open the login a profile records, if any, over the right kind of agent.
 fn open_session(name: &str, profile: &config::Profile) -> Result<Option<auth::Session>, String> {
@@ -315,6 +315,10 @@ fn open_session(name: &str, profile: &config::Profile) -> Result<Option<auth::Se
     return Ok(None);
   };
   let ca = profile.ca_cert.as_deref();
+  if profile.interactive {
+    let agent = net::agent(ca, None)?;
+    return auth::Session::interactive(name, client_id, issuer, agent).map(Some);
+  }
   Ok(Some(match (&profile.client_cert, &profile.client_key) {
     (Some(cert), Some(key)) => {
       auth::Session::with_certificate(name, client_id, issuer, net::agent(ca, Some((cert, key)))?)
@@ -512,12 +516,6 @@ fn run_keygen(profile: &str, force: bool) -> i32 {
 }
 
 fn run_login(client_id: Option<&str>, certificate: Option<(&str, &str)>, profile: &str) -> i32 {
-  let Some(client_id) = client_id else {
-    eprintln!(
-      "interactive login is not available yet; pass --client-id <id> to log in as a machine client"
-    );
-    return EXIT_USAGE;
-  };
   let path = config::config_path();
   let mut cfg = match config::Config::load(&path) {
     Ok(cfg) => cfg,
@@ -555,8 +553,8 @@ fn run_login(client_id: Option<&str>, certificate: Option<(&str, &str)>, profile
     }
   };
 
-  let issuer = match auth::discover_issuer(&agent, &base) {
-    Ok(Some(issuer)) => issuer,
+  let found = match auth::discover(&agent, &base) {
+    Ok(Some(found)) => found,
     Ok(None) => {
       eprintln!("{base} does not require login");
       return EXIT_USAGE;
@@ -566,40 +564,80 @@ fn run_login(client_id: Option<&str>, certificate: Option<(&str, &str)>, profile
       return EXIT_NETWORK;
     }
   };
-  let session = if certificate.is_some() {
-    auth::Session::with_certificate(profile, client_id, &issuer, agent)
-  } else {
-    match auth::Session::with_key(profile, client_id, &issuer, agent) {
-      Ok(session) => session,
-      Err(e) => {
-        eprintln!("{e}");
+  let issuer = found.issuer;
+
+  // Each branch proves the login works before anything is recorded.
+  let interactive = client_id.is_none();
+  let (client_id, how) = match client_id {
+    // A person, confirming in a browser.
+    None => {
+      let Some(client_id) = found.cli_client_id else {
+        eprintln!("{base} does not say which client to log in with; use --client-id");
         return EXIT_USAGE;
+      };
+      let login = auth::Session::device_login(profile, &client_id, &issuer, agent, |prompt| {
+        eprintln!("To log in, open this page in a browser:");
+        eprintln!();
+        eprintln!(
+          "  {}",
+          prompt
+            .verification_uri_complete
+            .as_deref()
+            .unwrap_or(&prompt.verification_uri)
+        );
+        eprintln!();
+        eprintln!("and confirm the code {}", prompt.user_code);
+        eprintln!("Waiting for you to finish in the browser...");
+      });
+      if let Err(e) = login {
+        eprintln!("{e}");
+        return EXIT_NETWORK;
       }
+      (client_id, "a browser login")
+    }
+    Some(client_id) => {
+      let session = if certificate.is_some() {
+        auth::Session::with_certificate(profile, client_id, &issuer, agent)
+      } else {
+        match auth::Session::with_key(profile, client_id, &issuer, agent) {
+          Ok(session) => session,
+          Err(e) => {
+            eprintln!("{e}");
+            return EXIT_USAGE;
+          }
+        }
+      };
+      session.forget_token();
+      if let Err(e) = session.token() {
+        eprintln!("{e}");
+        return EXIT_NETWORK;
+      }
+      let how = if certificate.is_some() {
+        "its TLS client certificate"
+      } else {
+        "its key"
+      };
+      (client_id.to_string(), how)
     }
   };
-  // Prove the login works before recording it.
-  session.forget_token();
-  if let Err(e) = session.token() {
-    eprintln!("{e}");
-    return EXIT_NETWORK;
-  }
+
   if let Some(entry) = cfg.profiles.get_mut(profile) {
-    entry.client_id = Some(client_id.to_string());
+    entry.interactive = interactive;
+    entry.client_id = Some(client_id.clone());
     entry.issuer = Some(issuer.clone());
-    (entry.client_cert, entry.client_key) = certificate.clone().unzip();
+    (entry.client_cert, entry.client_key) = certificate.unzip();
   }
   if let Err(e) = cfg.save(&path) {
     eprintln!("{e}");
     return EXIT_USAGE;
   }
-  let how = if certificate.is_some() {
-    "its TLS client certificate"
+  if interactive {
+    eprintln!("profile '{profile}' logged in to {base} with {how} (issuer {issuer})");
   } else {
-    "its key"
-  };
-  eprintln!(
-    "profile '{profile}' logged in to {base} as '{client_id}' with {how} (issuer {issuer})"
-  );
+    eprintln!(
+      "profile '{profile}' logged in to {base} as '{client_id}' with {how} (issuer {issuer})"
+    );
+  }
   EXIT_OK
 }
 
