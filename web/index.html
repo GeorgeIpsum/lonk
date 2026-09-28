@@ -8,6 +8,11 @@
 <body>
   <h1>lonk</h1>
   <p>Paste a long URL, get a short one — with a QR code.</p>
+  <p id="account" hidden>
+    <span id="who"></span>
+    <button id="sign-in" type="button" hidden>Sign in</button>
+    <button id="sign-out" type="button" hidden>Sign out</button>
+  </p>
   <form id="form">
     <input type="url" id="url" placeholder="https://example.com/very/long/url" required>
     <button type="submit">Shorten</button>
@@ -24,6 +29,11 @@
     <div id="headers"></div>
     <button id="add-header" type="button">Add header</button>
   </details>
+  <section id="mine" hidden>
+    <h2>Your links</h2>
+    <p id="no-links" class="hint">You have not created any links yet.</p>
+    <ul id="links"></ul>
+  </section>
   <script type="module" src="/src/main.ts"></script>
 </body>
 </html>
