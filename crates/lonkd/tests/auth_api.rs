@@ -1097,6 +1097,66 @@ fn a_pointer_refreshes_an_expired_link_and_survives_its_deletion() {
 }
 
 #[test]
+fn one_link_can_have_several_independent_pointers() {
+  let w = world();
+  let a = alice();
+  let original = create_body(&w, &a, POINTABLE);
+  let old = original["id"].as_str().unwrap();
+
+  let (first_status, first) = point(&w, &admin(), old, r#"{"expires_in": 60}"#);
+  let (second_status, second) = point(&w, &admin(), old, "{}");
+  assert_eq!(first_status, Status::Created);
+  assert_eq!(second_status, Status::Created);
+  let one = first["id"].as_str().unwrap();
+  let two = second["id"].as_str().unwrap();
+  assert_ne!(one, two);
+  assert_ne!(one, old);
+  assert_ne!(two, old);
+
+  // Both name the same original and carry the same copy, each with its
+  // own expiry.
+  for made in [&first, &second] {
+    assert_eq!(made["points_to"], old);
+    assert_eq!(made["url"], "https://example.com/p?x=1");
+    assert_eq!(made["metadata"]["order"], 7);
+  }
+  assert!(first.get("expires_at").is_some());
+  assert!(second.get("expires_at").is_none());
+
+  // All three redirect at once, each appending its own slug.
+  let location = |id: &str| {
+    let res = w.client.get(format!("/{id}")).dispatch();
+    res.headers().get_one("Location").map(str::to_string)
+  };
+  for id in [old, one, two] {
+    assert_eq!(
+      location(id),
+      Some(format!("https://example.com/p?x=1&lonk={id}"))
+    );
+  }
+
+  // The admin's list shows both under the original's slug.
+  let mine = w.list(&admin(), "/api/links");
+  let family: Vec<&str> = mine
+    .iter()
+    .filter(|row| row["points_to"] == old)
+    .map(|row| row["id"].as_str().unwrap())
+    .collect();
+  assert_eq!(family.len(), 2);
+  assert!(family.contains(&one) && family.contains(&two));
+
+  // Deleting one pointer leaves the other and the original alone.
+  let uri = format!("/api/links/{one}");
+  assert_eq!(
+    w.send(&admin(), Method::Delete, &uri, None).status(),
+    Status::NoContent
+  );
+  assert_eq!(location(one), None);
+  assert!(location(two).is_some());
+  assert!(location(old).is_some());
+}
+
+#[test]
 fn pointers_need_an_admin_and_the_creators_consent() {
   let w = world();
   let a = alice();
