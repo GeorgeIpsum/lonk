@@ -30,7 +30,7 @@ your first short link.
 - [Running the server](server.md) — `lonkd`, environment variables, full
   API reference with request/response examples.
 - [The `lonk` CLI](cli.md) — install, `setup`, shortening URLs, headers,
-  QR codes, `status`, exit codes.
+  QR codes, `status`, logging in, `list`, `rm`, exit codes.
 - [Custom response headers](headers.md) — what they can and can't do,
   use cases, validation rules.
 - [Customizing the UI](customizing.md) — the bundled web UI, hot-reload

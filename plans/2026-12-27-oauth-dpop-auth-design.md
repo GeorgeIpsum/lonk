@@ -1,7 +1,7 @@
 # Design: OAuth 2.0 auth with DPoP / mTLS sender-constrained tokens
 
 Date: 2026-12-27
-Status: approved; phase 1 built (see "As built" at the end)
+Status: approved; phases 1 and 2 built (see "As built" at the end)
 
 ## Goal
 
@@ -344,3 +344,23 @@ registered as an inline JWKS) and a DPoP proof on the token request:
   whose tokens are RS256-signed.
 - **Key generation.** There is no `lonk keygen` until phase 2; the guide
   gives a Node one-liner.
+
+## As built: phase 2 differences from the text above
+
+- **Issuer pinned at login.** `lonk login` stores the discovered issuer in
+  the profile next to the client id, so later runs do not re-read the
+  server's metadata to decide where to send client assertions.
+- **`login` verifies before recording.** It fetches a token first; a client
+  the issuer refuses is not written to the profile.
+- **Key id.** The public JWK's `kid` is the key's RFC 7638 thumbprint.
+- **`keygen` is idempotent.** It prints the existing public key unless
+  `--force` is given.
+- **Stale tokens.** On a `401` with a cached token the CLI drops it,
+  fetches a new one and retries once.
+- **Nonces.** The CLI retries a token request once with the issuer's
+  `DPoP-Nonce` if one is demanded.
+- **`setup` ends a login** when it points the profile at a different server.
+- **mTLS login** (`--cert`/`--key`) is phase 3, with the server side.
+- **Verified** against Keycloak 26.4 through the compose stack: `keygen`,
+  `add-machine.sh`, `login`, create, `list`, `status`, `rm`, and refusal of
+  a new token after `rm-machine.sh`.
