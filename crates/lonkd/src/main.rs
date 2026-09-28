@@ -5,5 +5,9 @@ fn rocket() -> _ {
     std::fs::create_dir_all(&dir).expect("failed to create config dir");
     dir.join("lonk.db").to_string_lossy().into_owned()
   });
-  lonkd::rocket_app(&db_path)
+  let auth = lonkd_auth::AuthConfig::from_env().unwrap_or_else(|e| {
+    eprintln!("lonkd: {e}");
+    std::process::exit(2);
+  });
+  lonkd::rocket_app(&db_path, auth)
 }
