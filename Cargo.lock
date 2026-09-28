@@ -953,6 +953,7 @@ name = "lonkd"
 version = "0.1.0"
 dependencies = [
  "lonk-core",
+ "lonkd-auth",
  "qrcode",
  "rand",
  "rocket",
