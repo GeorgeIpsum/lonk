@@ -38,7 +38,7 @@ entirely.
 
 | Endpoint            | Description                                               |
 | ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | Create a short link, optionally with custom response headers. |
+| `POST /api/links`   | Create a short link, optionally with custom response headers and an expiry. |
 | `POST /api/valid`   | Validate a URL locally, no link is created.                |
 | `GET /<id>`          | `303` redirect to the original URL, carrying the link's custom response headers. |
 | `GET /<id>/qr`       | SVG QR code that encodes the short link's URL.              |
@@ -58,9 +58,11 @@ for unknown links, `500` for server-side failures).
 
 ### `POST /api/links`
 
-Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...]}` —
+Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in": <seconds>}` —
 `headers` is optional and defaults to `[]`; at most 16 pairs (see
 [Custom response headers](headers.md) for the validation rules).
+`expires_in` is optional; without it the link never expires (see
+[Expiry](#expiry) below).
 
 Without headers:
 
@@ -85,6 +87,29 @@ curl -s -X POST http://127.0.0.1:8000/api/links \
 ```json
 {"id":"tm5kE5M","url":"https://example.com/a","short_url":"/tm5kE5M","qr_url":"/tm5kE5M/qr","headers":[["Set-Cookie","seen=1; Path=/"],["Cache-Control","no-store"]]}
 ```
+
+#### Expiry
+
+`expires_in` is a whole number of seconds from now, from `1` to
+`315360000` (ten years). The response then carries `expires_at`, in UTC:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/links \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/a","expires_in":604800}'
+```
+
+```json
+{"id":"k3TqW0z","url":"https://example.com/a","short_url":"/k3TqW0z","qr_url":"/k3TqW0z/qr","headers":[],"expires_at":"2027-01-03 12:00:00"}
+```
+
+From that moment `GET /<id>`, `/<id>/qr` and `/<id>/status` answer `404`,
+exactly as for a link that never existed. An expiry cannot be changed
+after creation. The row is kept, so the slug is never given to another
+link; with [authentication](auth.md) on, the owner still sees it in
+`GET /api/links` (with `"expired": true`) and can delete it. The server
+sets no expiry of its own: a request without `expires_in` makes a permanent
+link.
 
 The response is `201 Created`. Rejected input comes back `400`, e.g. too
 many header pairs:
