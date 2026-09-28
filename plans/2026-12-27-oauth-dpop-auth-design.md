@@ -1,7 +1,7 @@
 # Design: OAuth 2.0 auth with DPoP / mTLS sender-constrained tokens
 
 Date: 2026-12-27
-Status: draft (awaiting review)
+Status: approved; phase 1 built (see "As built" at the end)
 
 ## Goal
 
@@ -318,3 +318,29 @@ registered as an inline JWKS) and a DPoP proof on the token request:
 - Client attributes used: `use.jwks.string`, `jwks.string`,
   `token.endpoint.auth.signing.alg`, `dpop.bound.access.tokens`, with
   `clientAuthenticatorType: client-jwt`.
+
+## As built: phase 1 differences from the text above
+
+- **Paging cursor.** `GET /api/links` takes `?before=<link id>`, not a
+  `created_at` value: timestamps have one-second resolution and would skip
+  rows that share a second.
+- **Admin listing.** `?all=true` (admin only) lists every link including
+  unowned ones, in addition to `?owner=<sub>`. Rows carry `owner_sub` and
+  `owner_client`.
+- **Mappers, not a shared client scope.** The audience and roles mappers
+  are attached to each client directly (in `lonk-realm.json` and by
+  `add-machine.sh`). Defining client scopes in a realm import risks
+  replacing Keycloak's built-in ones.
+- **Roles claim path.** `LONK_OIDC_ROLES_CLAIM` accepts a dotted path such
+  as `realm_access.roles`, so an issuer without a flat roles mapper works.
+- **Metadata.** The document also carries `lonk_audience`,
+  `bearer_methods_supported` and `dpop_signing_alg_values_supported`, and
+  does not advertise certificate-bound tokens until phase 3 adds them.
+- **`AuthConfig`.** No `mtls_cert_header` yet; a token bound only to a
+  certificate is refused with an explicit message.
+- **Live test.** `deploy/compose/smoke-test.mjs` (Node, no dependencies)
+  rather than a Rust `*_live.rs` test, so it can drive `add-machine.sh` and
+  doubles as a reference client. Passed 28 checks against Keycloak 26.4,
+  whose tokens are RS256-signed.
+- **Key generation.** There is no `lonk keygen` until phase 2; the guide
+  gives a Node one-liner.
