@@ -31,6 +31,11 @@ pub struct Cli {
   #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
   pub headers: Vec<String>,
 
+  /// Make the created link(s) stop working after this long, e.g. 30m, 12h,
+  /// 7d, 2w; "never" overrides a profile default
+  #[arg(long, value_name = "DURATION")]
+  pub expires: Option<String>,
+
   #[command(subcommand)]
   pub cmd: Option<Cmd>,
 }
@@ -44,6 +49,10 @@ pub enum Cmd {
     /// Also trust this CA certificate (PEM) for the server and its token issuer
     #[arg(long, value_name = "FILE")]
     cacert: Option<String>,
+    /// Default lifetime for links made with this profile, e.g. 30d;
+    /// "never" removes the default
+    #[arg(long, value_name = "DURATION")]
+    expires: Option<String>,
   },
   /// Check whether a short link's destination is alive
   Status {
@@ -185,6 +194,23 @@ mod tests {
     assert!(Cli::try_parse_from(["lonk", "login", "--client-id", "m", "--cert", "c.pem"]).is_err());
     assert!(Cli::try_parse_from(["lonk", "login", "--client-id", "m", "--key", "k.pem"]).is_err());
     assert!(Cli::try_parse_from(["lonk", "login", "--cert", "c.pem", "--key", "k.pem"]).is_err());
+  }
+
+  #[test]
+  fn parses_expires_for_shortening_and_for_setup() {
+    let cli = Cli::try_parse_from(["lonk", "--expires", "7d", "https://a.example"]).unwrap();
+    assert_eq!(cli.expires.as_deref(), Some("7d"));
+    let cli = Cli::try_parse_from(["lonk", "setup", "--expires", "never"]).unwrap();
+    assert_eq!(cli.expires, None);
+    match cli.cmd {
+      Some(Cmd::Setup {
+        base_url, expires, ..
+      }) => {
+        assert_eq!(base_url, None);
+        assert_eq!(expires.as_deref(), Some("never"));
+      }
+      other => panic!("{other:?}"),
+    }
   }
 
   #[test]
