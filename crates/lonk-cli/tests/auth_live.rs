@@ -18,6 +18,7 @@ const PORT_OPEN: u16 = 8922;
 const PORT_PEOPLE: u16 = 8924;
 const PORT_EXPIRY: u16 = 8925;
 const PORT_METADATA: u16 = 8926;
+const PORT_POINTERS: u16 = 8927;
 
 struct ServerGuard(Child);
 
@@ -821,4 +822,87 @@ fn metadata_ref_and_the_reader_role() {
     assert!(err.contains("lonk-reader"), "{refused:?}: {err}");
   }
   assert_eq!(shown(&cli, &id)["id"], id.as_str());
+}
+
+#[test]
+fn pointers_from_the_cli() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_POINTERS, Some(&issuer.url));
+  let base = base(PORT_POINTERS);
+  let login = |client: &str| {
+    let cli = Cli::new();
+    cli.ok(&["setup", &base]);
+    cli.ok(&["keygen"]);
+    cli.ok(&["login", "--client-id", client]);
+    cli
+  };
+  let (user, ops) = (login("build-server"), login("ops"));
+  let config = || std::fs::read_to_string(user.dir.path().join("config.toml")).unwrap();
+  let shown = |cli: &Cli, link: &str| -> Value {
+    serde_json::from_str(&cli.ok(&["show", link.trim()])).unwrap()
+  };
+
+  // Off unless asked: this server's default is no.
+  let closed = user.ok(&["https://example.com/closed"]);
+  assert!(shown(&user, &closed).get("pointable").is_none());
+  let err = ops.fails(&["point", closed.trim()], 1);
+  assert!(err.contains("does not allow pointers"), "{err}");
+
+  // Asked for on the link; it expires almost at once.
+  let brief = user.ok(&[
+    "--pointable",
+    "--expires",
+    "1s",
+    "--metadata",
+    r#"{"order": 7}"#,
+    "https://example.com/brief",
+  ]);
+  assert_eq!(shown(&user, &brief)["pointable"], true);
+  // Only an admin may point, and the refusal says nothing about the link.
+  let err = user.fails(&["point", brief.trim()], 2);
+  assert!(err.contains("lonk-admin"), "{err}");
+  std::thread::sleep(Duration::from_millis(2100));
+  let dead = ureq::get(brief.trim()).call();
+  assert!(matches!(dead, Err(ureq::Error::Status(404, _))));
+
+  // The admin refreshes it: a new short link to the same place, carrying
+  // the same metadata, with an expiry of its own.
+  let fresh = ops.ok(&["point", brief.trim(), "--expires", "7d"]);
+  assert_ne!(fresh, brief);
+  assert_eq!(location(&fresh), "https://example.com/brief");
+  let detail = shown(&ops, &fresh);
+  assert_eq!(
+    detail["points_to"],
+    brief.trim().rsplit('/').next().unwrap()
+  );
+  assert_eq!(detail["metadata"]["order"], 7);
+  assert!(detail["expires_at"].is_string() && detail.get("expired").is_none());
+  assert_eq!(detail["owner_client"], "ops");
+  // Still dead under its old address.
+  assert!(ureq::get(brief.trim()).call().is_err());
+  let err = ops.fails(&["point", "nosuch1"], 1);
+  assert!(err.contains("no such link"), "{err}");
+  let err = ops.fails(&["point", brief.trim(), "--expires", "soon"], 1);
+  assert!(err.contains("invalid duration"), "{err}");
+
+  // A profile default, and the flag overriding it both ways.
+  let out = user.run(&["setup", "--pointable", "yes"]);
+  let stderr = String::from_utf8(out.stderr).unwrap();
+  assert_eq!(out.status.code(), Some(0), "{stderr}");
+  assert!(stderr.contains("allow pointers"), "{stderr}");
+  assert!(config().contains("pointable = true"), "{}", config());
+  assert!(config().contains("client_id"), "{}", config());
+  let by_default = user.ok(&["https://example.com/by-default"]);
+  assert_eq!(shown(&user, &by_default)["pointable"], true);
+  let refused = user.ok(&["--no-pointable", "https://example.com/refused"]);
+  assert!(shown(&user, &refused).get("pointable").is_none());
+  user.ok(&["setup", "--pointable", "no"]);
+  assert!(config().contains("pointable = false"), "{}", config());
+  let allowed = user.ok(&["--pointable", "https://example.com/allowed"]);
+  assert_eq!(shown(&user, &allowed)["pointable"], true);
+  user.ok(&["setup", "--pointable", "server"]);
+  assert!(!config().contains("pointable"), "{}", config());
+  let err = user.fails(&["setup", "--pointable", "maybe"], 1);
+  assert!(err.contains("yes, no or server"), "{err}");
 }

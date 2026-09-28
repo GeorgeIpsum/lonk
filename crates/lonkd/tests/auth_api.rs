@@ -780,6 +780,7 @@ fn an_expired_link_is_gone_for_a_reader_but_not_its_owner() {
       expires_at: Some(lonkd::db::now() - 60),
       metadata: Some(r#"{"order":7}"#),
       ref_param: None,
+      pointable: false,
     };
     assert!(db
       .insert_with("gone001", DEAD_URL, "[]", Some(owner), extras)
@@ -962,4 +963,206 @@ fn whoami_reports_the_callers_lonk_roles_and_nothing_else() {
     w.send(&nobody, Method::Get, "/api/whoami", None).status(),
     Status::Forbidden
   );
+}
+
+const POINTABLE: &str = r#"{"url": "https://example.com/p?x=1", "pointable": true, "ref": true,
+  "headers": [["X-Demo", "1"]], "metadata": {"order": 7}, "expires_in": 3600}"#;
+
+fn point(w: &World, who: &Caller, target: &str, body: &str) -> (Status, Value) {
+  let uri = format!("/api/links/{target}/pointers");
+  let res = w.send(who, Method::Post, &uri, Some(body));
+  (res.status(), res.into_json().unwrap())
+}
+
+#[test]
+fn an_admin_points_a_new_link_at_one_that_allows_it() {
+  let w = world();
+  let a = alice();
+  let original = create_body(&w, &a, POINTABLE);
+  assert_eq!(original["pointable"], true);
+  let old = original["id"].as_str().unwrap();
+
+  let (status, made) = point(&w, &admin(), old, r#"{"expires_in": 60}"#);
+  assert_eq!(status, Status::Created);
+  let new = made["id"].as_str().unwrap();
+  assert_ne!(new, old);
+  assert_eq!(made["points_to"], old);
+  assert_eq!(made["url"], "https://example.com/p?x=1");
+  assert_eq!(made["headers"], serde_json::json!([["X-Demo", "1"]]));
+  assert_eq!(made["metadata"]["order"], 7);
+  assert_eq!(made["ref"], "lonk");
+  assert_eq!(made["pointable"], true);
+  assert_eq!(made["short_url"], format!("/{new}"));
+  // Its own expiry, not the original's hour.
+  assert!(made["expires_at"].as_str().unwrap() < original["expires_at"].as_str().unwrap());
+
+  // Following it: the original's destination and headers, its own slug.
+  let res = w.client.get(format!("/{new}")).dispatch();
+  assert_eq!(res.status(), Status::SeeOther);
+  assert_eq!(
+    res.headers().get_one("Location").unwrap(),
+    format!("https://example.com/p?x=1&lonk={new}")
+  );
+  assert_eq!(res.headers().get_one("X-Demo"), Some("1"));
+
+  // It belongs to the admin: the original's owner neither lists it nor
+  // can look it up or delete it; a reader can read it like any live link.
+  assert_eq!(ids(&w.list(&a, "/api/links")), [old]);
+  let uri = format!("/api/links/{new}");
+  assert_eq!(
+    w.send(&a, Method::Get, &uri, None).status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    w.send(&a, Method::Delete, &uri, None).status(),
+    Status::NotFound
+  );
+  let res = w.send(&reader(), Method::Get, &uri, None);
+  let seen: Value = res.into_json().unwrap();
+  assert_eq!(seen["points_to"], old);
+  assert_eq!(seen["metadata"]["order"], 7);
+  assert_eq!(seen["owner_sub"], "sub-admin");
+  let mine = w.list(&admin(), "/api/links");
+  assert_eq!(mine[0]["points_to"], old);
+
+  // No expiry asked for: the pointer never expires.
+  let (_, forever) = point(&w, &admin(), old, "{}");
+  assert!(forever.get("expires_at").is_none());
+}
+
+#[test]
+fn a_pointer_refreshes_an_expired_link_and_survives_its_deletion() {
+  let w = world();
+  let a = alice();
+  {
+    let db = Db::open(&w.db_path).unwrap();
+    let owner = lonkd::db::Owner {
+      sub: a.sub,
+      client: a.client,
+    };
+    let extras = lonkd::db::Extras {
+      expires_at: Some(lonkd::db::now() - 60),
+      metadata: Some(r#"{"order":7}"#),
+      ref_param: None,
+      pointable: true,
+    };
+    assert!(db
+      .insert_with(
+        "gone001",
+        "https://example.com/old",
+        "[]",
+        Some(owner),
+        extras
+      )
+      .unwrap());
+  }
+  assert_eq!(
+    w.client.get("/gone001").dispatch().status(),
+    Status::NotFound
+  );
+  let (status, made) = point(&w, &admin(), "gone001", "{}");
+  assert_eq!(status, Status::Created);
+  let new = made["id"].as_str().unwrap().to_string();
+  let follow = |id: &str| {
+    let res = w.client.get(format!("/{id}")).dispatch();
+    (
+      res.status(),
+      res.headers().get_one("Location").map(str::to_string),
+    )
+  };
+  assert_eq!(
+    follow(&new),
+    (
+      Status::SeeOther,
+      Some("https://example.com/old".to_string())
+    )
+  );
+  // The old short link itself stays dead.
+  assert_eq!(follow("gone001").0, Status::NotFound);
+
+  // A pointer to the pointer records the original, and both keep working
+  // once the original is gone.
+  let (_, second) = point(&w, &admin(), &new, "{}");
+  assert_eq!(second["points_to"], "gone001");
+  assert_eq!(
+    w.send(&a, Method::Delete, "/api/links/gone001", None)
+      .status(),
+    Status::NoContent
+  );
+  assert_eq!(follow(&new).0, Status::SeeOther);
+  assert_eq!(follow(second["id"].as_str().unwrap()).0, Status::SeeOther);
+  let res = w.send(&reader(), Method::Get, &format!("/api/links/{new}"), None);
+  let seen: Value = res.into_json().unwrap();
+  assert_eq!(seen["metadata"]["order"], 7);
+}
+
+#[test]
+fn pointers_need_an_admin_and_the_creators_consent() {
+  let w = world();
+  let a = alice();
+  let open = create_body(&w, &a, POINTABLE);
+  let open = open["id"].as_str().unwrap();
+  let closed = create_body(&w, &a, r#"{"url": "https://example.com/closed"}"#);
+  assert!(closed.get("pointable").is_none());
+  let closed = closed["id"].as_str().unwrap();
+  let refused = create_body(
+    &w,
+    &a,
+    r#"{"url": "https://example.com/no", "pointable": false}"#,
+  );
+
+  // Not the owner, not another user, not a reader: and they are told the
+  // same whether or not the link exists or allows it.
+  for who in [&a, &bob(), &reader()] {
+    for target in [open, closed, "nosuch1"] {
+      let (status, _) = point(&w, who, target, "{}");
+      assert_eq!(status, Status::Forbidden, "{} {target}", who.sub);
+    }
+  }
+  let uri = format!("/api/links/{open}/pointers");
+  let anon = w
+    .client
+    .post(uri)
+    .header(ContentType::JSON)
+    .body("{}")
+    .dispatch();
+  assert_eq!(anon.status(), Status::Unauthorized);
+
+  // An admin, but the creator did not allow it.
+  for target in [closed, refused["id"].as_str().unwrap()] {
+    let (status, body) = point(&w, &admin(), target, "{}");
+    assert_eq!(status, Status::Conflict);
+    assert_eq!(body["error"], "this link does not allow pointers");
+  }
+  w.legacy_link("old0001");
+  assert_eq!(point(&w, &admin(), "old0001", "{}").0, Status::Conflict);
+  assert_eq!(point(&w, &admin(), "nosuch1", "{}").0, Status::NotFound);
+  let (status, _) = point(&w, &admin(), open, r#"{"expires_in": 0}"#);
+  assert_eq!(status, Status::BadRequest);
+  // Nothing was created by any of that.
+  assert_eq!(w.list(&admin(), "/api/links?all=true").len(), 4);
+}
+
+#[test]
+fn the_server_decides_pointability_when_the_creator_does_not() {
+  let w = world_with(lonkd::Settings {
+    pointable_default: true,
+    ..lonkd::Settings::default()
+  });
+  let a = alice();
+  let by_default = create_body(&w, &a, r#"{"url": "https://example.com/d"}"#);
+  assert_eq!(by_default["pointable"], true);
+  let opted_out = create_body(
+    &w,
+    &a,
+    r#"{"url": "https://example.com/o", "pointable": false}"#,
+  );
+  assert!(opted_out.get("pointable").is_none());
+  let rows = w.list(&a, "/api/links");
+  assert!(rows[0].get("pointable").is_none());
+  assert_eq!(rows[1]["pointable"], true);
+  let target = by_default["id"].as_str().unwrap();
+  assert_eq!(point(&w, &admin(), target, "{}").0, Status::Created);
+  let target = opted_out["id"].as_str().unwrap();
+  assert_eq!(point(&w, &admin(), target, "{}").0, Status::Conflict);
 }

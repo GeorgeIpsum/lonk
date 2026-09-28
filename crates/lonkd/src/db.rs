@@ -54,6 +54,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 4 {
+    // 4: whether an admin may point a new link at this one (existing rows:
+    // no), and for a pointer the slug of the link it was copied from.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN pointable INTEGER NOT NULL DEFAULT 0;
+       ALTER TABLE links ADD COLUMN points_to TEXT;
+       PRAGMA user_version = 4;
+       COMMIT;",
+    )?;
+  }
   Ok(())
 }
 
@@ -90,6 +101,7 @@ pub struct Extras<'a> {
   /// Compact JSON, already validated.
   pub metadata: Option<&'a str>,
   pub ref_param: Option<&'a str>,
+  pub pointable: bool,
 }
 
 // Matches rows that still redirect; ?N is the current time.
@@ -145,8 +157,9 @@ impl Db {
     let conn = self.0.lock().unwrap();
     let n = conn.execute(
       "INSERT OR IGNORE INTO links
-         (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param)
-       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8)",
+         (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param,
+          pointable)
+       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
       rusqlite::params![
         id,
         url,
@@ -155,8 +168,34 @@ impl Db {
         owner.map(|o| o.client),
         extras.expires_at,
         extras.metadata,
-        extras.ref_param
+        extras.ref_param,
+        extras.pointable
       ],
+    )?;
+    Ok(n == 1)
+  }
+
+  /// Create `id` as a pointer to `target`: a copy of everything the target
+  /// carries except its owner and expiry, taken now, so it no longer
+  /// depends on the target. A pointer to a pointer records the original.
+  /// Returns Ok(false) if `id` is taken, or `target` is missing or does not
+  /// allow pointers.
+  pub fn insert_pointer(
+    &self,
+    id: &str,
+    target: &str,
+    owner: Owner<'_>,
+    expires_at: Option<i64>,
+  ) -> rusqlite::Result<bool> {
+    let conn = self.0.lock().unwrap();
+    let n = conn.execute(
+      "INSERT OR IGNORE INTO links
+         (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param,
+          pointable, points_to)
+       SELECT ?1, url, datetime('now'), headers, ?2, ?3, ?4, metadata, ref_param,
+              pointable, COALESCE(points_to, id)
+       FROM links WHERE id = ?5 AND pointable = 1",
+      rusqlite::params![id, owner.sub, owner.client, expires_at, target],
     )?;
     Ok(n == 1)
   }
@@ -169,11 +208,11 @@ impl Db {
     conn
       .query_row(
         "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
-                metadata
+                pointable, points_to, metadata
          FROM links WHERE id = ?1",
         [id],
         |row| {
-          let metadata: Option<String> = row.get(8)?;
+          let metadata: Option<String> = row.get(10)?;
           Ok(LinkDetail {
             link: summary(row, now)?,
             metadata: metadata.and_then(|json| serde_json::from_str(&json).ok()),
@@ -215,7 +254,8 @@ impl Db {
     };
     let conn = self.0.lock().unwrap();
     let mut stmt = conn.prepare(
-      "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param
+      "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
+              pointable, points_to
        FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
@@ -269,7 +309,7 @@ impl Db {
 }
 
 /// A row selected as `id, url, created_at, headers, owner_sub, owner_client,
-/// expires_at, ref_param`.
+/// expires_at, ref_param, pointable, points_to`.
 fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
   let expires_at: Option<i64> = row.get(6)?;
   Ok(LinkSummary {
@@ -282,6 +322,8 @@ fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
     expires_at: expires_at.map(lonk_core::expiry::format_utc),
     expired: expires_at.is_some_and(|at| at <= now),
     ref_param: row.get(7)?,
+    pointable: row.get(8)?,
+    points_to: row.get(9)?,
   })
 }
 
@@ -406,7 +448,7 @@ mod tests {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-      assert_eq!(version, 3);
+      assert_eq!(version, 4);
     }
     let db = Db::open(path).unwrap();
     assert!(db
@@ -545,6 +587,7 @@ mod tests {
       expires_at: Some(now() - 1),
       metadata: Some(r#"{"order":7}"#),
       ref_param: Some("src"),
+      pointable: false,
     };
     db.insert_with("m000001", "https://a.example/", "[]", Some(ALICE), extras)
       .unwrap();
@@ -565,6 +608,58 @@ mod tests {
     let rows = db.list(ListFilter::All, None, 10).unwrap();
     assert_eq!(rows[1].ref_param.as_deref(), Some("src"));
     assert!(!serde_json::to_string(&rows).unwrap().contains("order"));
+  }
+
+  #[test]
+  fn a_pointer_is_a_copy_that_outlives_its_target() {
+    let db = Db::open(":memory:").unwrap();
+    let extras = Extras {
+      expires_at: Some(now() - 1),
+      metadata: Some(r#"{"order":7}"#),
+      ref_param: Some("src"),
+      pointable: true,
+    };
+    let headers = r#"[["X-Demo","x"]]"#;
+    db.insert_with(
+      "orig001",
+      "https://a.example/",
+      headers,
+      Some(ALICE),
+      extras,
+    )
+    .unwrap();
+    db.insert("closed1", "https://a.example/", "[]", Some(ALICE), None)
+      .unwrap();
+    assert_eq!(db.get_link("orig001").unwrap(), None, "expired");
+
+    assert!(db.insert_pointer("ptr0001", "orig001", BOB, None).unwrap());
+    // Not without the target's consent, not to nothing, not over a taken slug.
+    assert!(!db.insert_pointer("ptr0002", "closed1", BOB, None).unwrap());
+    assert!(!db.insert_pointer("ptr0002", "nosuch1", BOB, None).unwrap());
+    assert!(!db.insert_pointer("closed1", "orig001", BOB, None).unwrap());
+
+    let target = db.get_link("ptr0001").unwrap().unwrap();
+    assert_eq!(target.url, "https://a.example/");
+    assert_eq!(target.headers, vec![("X-Demo".into(), "x".into())]);
+    assert_eq!(target.ref_param.as_deref(), Some("src"));
+    let detail = db.get_detail("ptr0001").unwrap().unwrap();
+    assert_eq!(detail.metadata, Some(serde_json::json!({"order": 7})));
+    assert_eq!(detail.link.points_to.as_deref(), Some("orig001"));
+    assert_eq!(detail.link.owner_sub.as_deref(), Some("sub-bob"));
+    assert!(detail.link.pointable && !detail.link.expired);
+    assert_eq!(detail.link.expires_at, None);
+
+    // A pointer to a pointer records the original, and none of them needs
+    // the original to still exist.
+    assert!(db
+      .insert_pointer("ptr0003", "ptr0001", ALICE, Some(now() + 60))
+      .unwrap());
+    assert!(db.delete("orig001").unwrap());
+    assert!(db.delete("ptr0001").unwrap());
+    let last = db.get_detail("ptr0003").unwrap().unwrap();
+    assert_eq!(last.link.points_to.as_deref(), Some("orig001"));
+    assert_eq!(last.metadata, Some(serde_json::json!({"order": 7})));
+    assert!(db.get_link("ptr0003").unwrap().is_some());
   }
 
   #[test]

@@ -38,6 +38,11 @@ pub struct Profile {
   /// server's parameter name, or a name. Absent: they do not.
   #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
   pub ref_param: Option<lonk_core::metadata::RefSetting>,
+  /// Whether links made with this profile allow pointers unless
+  /// `--pointable`/`--no-pointable` says otherwise. Absent: the server's
+  /// default decides.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pointable: Option<bool>,
 }
 
 impl Profile {
@@ -52,6 +57,7 @@ impl Profile {
       client_key: None,
       expires: None,
       ref_param: None,
+      pointable: None,
     }
   }
 
@@ -124,6 +130,7 @@ mod tests {
         client_key: Some("/etc/lonk/client.key".into()),
         expires: Some("30d".into()),
         ref_param: Some(lonk_core::metadata::RefSetting::Name("via".into())),
+        pointable: Some(false),
       },
     );
     cfg.save(&path).unwrap();

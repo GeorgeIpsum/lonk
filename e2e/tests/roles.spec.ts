@@ -109,6 +109,7 @@ test('an admin sees everyone\'s links and their metadata', async ({ page, baseUR
     '--metadata',
     '{"order": 7, "note": "<img src=x onerror=alert(1)>"}',
     '--ref',
+    '--pointable',
     'https://example.com/e2e/roles',
   ).trim();
   slug = short.split('/').pop()!;
@@ -125,8 +126,25 @@ test('an admin sees everyone\'s links and their metadata', async ({ page, baseUR
   await expect(metadata).toContainText('<img src=x onerror=alert(1)>');
   await expect(mine.first().locator('.metadata img')).toHaveCount(0);
   await expect(mine.first().locator('.detail')).toContainText(`?lonk=${slug}`);
-  await mine.first().getByRole('button', { name: /Details/ }).click();
-  await expect(mine.first().locator('.detail')).toHaveCount(0);
+
+  // The link allows pointers, so the admin can make one from here: a new
+  // short link to the same place.
+  await mine.first().getByRole('button', { name: 'Create pointer' }).click();
+  const pointer = page.locator('#short');
+  await expect(pointer).toContainText(baseURL!);
+  const pointerHref = (await pointer.getAttribute('href'))!;
+  const pointerSlug = pointerHref.split('/').pop()!;
+  expect(pointerSlug).not.toBe(slug);
+  const hop = await page.request.get(pointerHref, { maxRedirects: 0 });
+  expect(hop.status()).toBe(303);
+  expect(hop.headers().location).toBe(`https://example.com/e2e/roles?lonk=${pointerSlug}`);
+  await expect(page.locator('#links li')).toHaveCount(2);
+  const newest = page.locator('#links li').first();
+  await newest.getByRole('button', { name: /Details/ }).click();
+  await expect(newest.locator('.detail')).toContainText(`Pointer to${slug}`);
+  await expect(newest.locator('.metadata')).toContainText('"order": 7');
+  await newest.getByRole('button', { name: /^Delete/ }).click();
+  await expect(page.locator('#links li')).toHaveCount(1);
 
   // Everyone's links, with who made them.
   await page.check('#all-links');
