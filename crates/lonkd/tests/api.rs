@@ -465,5 +465,20 @@ fn metadata_is_refused_and_lookup_is_absent_while_auth_is_off() {
   assert_eq!(
     client.get("/api/whoami").dispatch().status(),
     Status::NotFound
+  ); // Pointers need an admin, and without auth there are none. The setting
+     // itself is accepted, so one request body works on any server.
+  let (status, body) = post(
+    &client,
+    r#"{"url": "https://example.com/a", "pointable": true}"#,
   );
+  assert_eq!(status, Status::Created);
+  let res = client
+    .post(format!(
+      "/api/links/{}/pointers",
+      body["id"].as_str().unwrap()
+    ))
+    .header(ContentType::JSON)
+    .body("{}")
+    .dispatch();
+  assert_eq!(res.status(), Status::NotFound);
 }

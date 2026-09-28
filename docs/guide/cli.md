@@ -56,7 +56,16 @@ lonk setup --ref=via              # or one of your own
 lonk setup --no-ref               # back to plain links
 ```
 
-Both defaults are your preferences, not the server's: they survive
+**Default pointability:** whether links made with a profile allow
+[pointers](#pointers---pointable-point):
+
+```bash
+lonk setup --pointable yes        # every new link allows pointers
+lonk setup --pointable no         # none does, whatever the server defaults to
+lonk setup --pointable server     # leave it to the server (the default)
+```
+
+These defaults are your preferences, not the server's: they survive
 pointing the profile at a different server.
 
 **Private CA:** if the server's certificate is signed by a CA your system
@@ -213,6 +222,37 @@ If the URL already has a parameter with that name the server refuses the
 link; pick another name. The parameter is visible to the visitor and can
 be edited or removed by them, so a destination should treat it as a hint:
 see [the API reference](server.md#telling-the-destination-which-link-was-used).
+
+## Pointers (`--pointable`, `point`)
+
+A pointer is a new link that takes over from an existing one, typically
+one that has expired. Only an admin can create one, and only for a link
+whose creator allowed it:
+
+```bash
+lonk --pointable --expires 7d https://example.com/a    # creator: allow pointers
+```
+
+`--no-pointable` refuses them. With neither flag the profile's default
+applies (see [Setup](#setup)), and failing that the server's. The choice
+is fixed once the link exists; `lonk show` reports `"pointable": true` on a
+link that allows them.
+
+Later, as an admin:
+
+```bash
+lonk point Ab3dEf9 --expires 30d       # or the full short URL
+```
+
+prints a new short link with the same destination, response headers, ref
+setting and metadata as `Ab3dEf9`, and its own expiry (`--expires`, else
+the profile's default, else none). The old short link is not revived: if
+it had expired it stays expired. The pointer is a copy, so it keeps
+working if the old link is deleted, and `lonk show` on it reports the old
+slug as `points_to`.
+
+Failures: `no such link: <slug>` or `<slug>: this link does not allow
+pointers` (exit `1`); without the admin role the server refuses (exit `2`).
 
 ## Custom response headers (`-H`)
 

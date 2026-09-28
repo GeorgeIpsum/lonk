@@ -4,6 +4,7 @@ import {
   LonkError,
   type HeaderPair,
   type LinkDetail,
+  type LinkResponse,
   type LinkSummary,
 } from 'lonk-client';
 import { SignedOutError, startAuth, type Auth } from './auth';
@@ -105,6 +106,50 @@ function row(term: string, value: string | HTMLElement): HTMLElement[] {
   return [dt, dd];
 }
 
+/** Put a link that was just made in the result area, with its QR code. */
+function showCreated(link: LinkResponse) {
+  short.href = link.short_url;
+  short.textContent = location.origin + link.short_url;
+  qr.src = link.qr_url;
+  expiry.hidden = !link.expires_at;
+  if (link.expires_at) expiry.textContent = `Expires ${localTime(link.expires_at)}`;
+  result.hidden = false;
+}
+
+/**
+ * Admin only: make a new link that takes over from link `id`, with an
+ * expiry chosen here (the same choices as the main form).
+ */
+function pointerControls(id: string): HTMLElement {
+  const box = document.createElement('span');
+  box.className = 'pointer';
+  const lifetime = expires.cloneNode(true) as HTMLSelectElement;
+  lifetime.removeAttribute('id');
+  lifetime.value = '';
+  lifetime.setAttribute('aria-label', 'Pointer expiry');
+  const create = document.createElement('button');
+  create.type = 'button';
+  create.textContent = 'Create pointer';
+  create.addEventListener('click', async () => {
+    error.hidden = true;
+    create.disabled = true;
+    try {
+      const seconds = Number(lifetime.value);
+      const link = await client.createPointer(id, seconds > 0 ? { expires_in: seconds } : {});
+      // Shown where a newly created link always is; the list is redrawn.
+      showCreated(link);
+      result.scrollIntoView({ block: 'nearest' });
+      void refreshLinks();
+    } catch (err) {
+      if (!sessionEnded(err)) showError(err);
+    } finally {
+      create.disabled = false;
+    }
+  });
+  box.append(lifetime, create);
+  return box;
+}
+
 /**
  * One link, in full. Metadata is shown to admins only, and always as text:
  * it is whatever the link's creator stored.
@@ -126,7 +171,10 @@ function renderDetail(detail: LinkDetail): HTMLElement {
   for (const [name, value] of detail.headers ?? []) {
     list.append(...row('Response header', `${name}: ${value}`));
   }
+  if (detail.points_to) list.append(...row('Pointer to', detail.points_to));
   if (isAdmin()) {
+    list.append(...row('Allows pointers', detail.pointable ? 'Yes' : 'No'));
+    if (detail.pointable) list.append(...row('New pointer', pointerControls(detail.id)));
     if (detail.metadata === undefined) {
       list.append(...row('Metadata', 'None'));
     } else {
@@ -251,11 +299,7 @@ form.addEventListener('submit', async (e) => {
       headers: collectHeaders(),
       ...(expiresIn > 0 ? { expires_in: expiresIn } : {}),
     });
-    short.href = link.short_url;
-    short.textContent = location.origin + link.short_url;
-    qr.src = link.qr_url;
-    expiry.hidden = !link.expires_at;
-    if (link.expires_at) expiry.textContent = `Expires ${localTime(link.expires_at)}`;
+    showCreated(link);
     // An older server ignores the request and makes a permanent link.
     if (expiresIn > 0 && !link.expires_at) {
       expiry.hidden = false;
