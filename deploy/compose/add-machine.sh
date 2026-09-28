@@ -2,28 +2,42 @@
 # Register a machine client in the compose stack's Keycloak.
 #
 #   ./add-machine.sh <name> <public-jwk-file> [--admin]
+#   ./add-machine.sh <name> --mtls [--admin]
 #
-# <public-jwk-file> holds the machine's PUBLIC key as a JWK (or a JWKS). The
-# machine authenticates by signing with the matching private key, which never
-# leaves it; Keycloak then issues it DPoP-bound access tokens for lonkd.
+# First form: <public-jwk-file> holds the machine's PUBLIC key as a JWK (or a
+# JWKS), e.g. from `lonk keygen`. The machine authenticates by signing with
+# the matching private key and gets DPoP-bound access tokens.
+#
+# Second form (needs the mTLS overlay, compose.mtls.yml): the machine
+# authenticates with a TLS client certificate whose subject is CN=<name>,
+# e.g. from ./issue-client-cert.sh, and gets tokens bound to that certificate.
+#
 # --admin grants lonk-admin (manage every link) instead of lonk-user.
 set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 64
 }
 
 [ $# -ge 2 ] || usage
 name=$1
-jwk_file=$2
+shift
 role=lonk-user
-case "${3:-}" in
-  "") ;;
-  --admin) role=lonk-admin ;;
-  *) usage ;;
-esac
+mtls=no
+jwk_file=
+for arg in "$@"; do
+  case "$arg" in
+    --admin) role=lonk-admin ;;
+    --mtls) mtls=yes ;;
+    -*) usage ;;
+    *)
+      [ -z "$jwk_file" ] || usage
+      jwk_file=$arg
+      ;;
+  esac
+done
 
 case "$name" in
   "" | *[!A-Za-z0-9._-]*)
@@ -31,23 +45,40 @@ case "$name" in
     exit 64
     ;;
 esac
-[ -r "$jwk_file" ] || {
-  echo "add-machine: cannot read $jwk_file" >&2
-  exit 66
-}
-# "d" is the private part of an EC, OKP or RSA key.
-if grep -Eq '"d"[[:space:]]*:' "$jwk_file"; then
-  echo "add-machine: $jwk_file contains a PRIVATE key; pass the public JWK only" >&2
-  exit 65
-fi
 
-jwk=$(tr -d '\n\r\t' <"$jwk_file")
-case "$jwk" in
-  *'"keys"'*) jwks=$jwk ;;
-  *) jwks="{\"keys\":[$jwk]}" ;;
-esac
-# The key set is stored as a string attribute: escape it as a JSON string.
-jwks_string=$(printf '%s' "$jwks" | sed 's/\\/\\\\/g; s/"/\\"/g')
+if [ "$mtls" = yes ]; then
+  [ -z "$jwk_file" ] || usage
+  authenticator=client-x509
+  # Exact subject match. Any certificate from the CA Caddy trusts with this
+  # subject is this machine, so the CA key is what guards the identity.
+  attributes="\"x509.subjectdn\": \"CN=$name\",
+    \"x509.allow.regex.pattern.comparison\": \"false\",
+    \"tls.client.certificate.bound.access.tokens\": \"true\""
+  how="its TLS client certificate (CN=$name)"
+else
+  [ -n "$jwk_file" ] || usage
+  [ -r "$jwk_file" ] || {
+    echo "add-machine: cannot read $jwk_file" >&2
+    exit 66
+  }
+  # "d" is the private part of an EC, OKP or RSA key.
+  if grep -Eq '"d"[[:space:]]*:' "$jwk_file"; then
+    echo "add-machine: $jwk_file contains a PRIVATE key; pass the public JWK only" >&2
+    exit 65
+  fi
+  jwk=$(tr -d '\n\r\t' <"$jwk_file")
+  case "$jwk" in
+    *'"keys"'*) jwks=$jwk ;;
+    *) jwks="{\"keys\":[$jwk]}" ;;
+  esac
+  # The key set is stored as a string attribute: escape it as a JSON string.
+  jwks_string=$(printf '%s' "$jwks" | sed 's/\\/\\\\/g; s/"/\\"/g')
+  authenticator=client-jwt
+  attributes="\"use.jwks.string\": \"true\",
+    \"jwks.string\": \"$jwks_string\",
+    \"dpop.bound.access.tokens\": \"true\""
+  how="its key"
+fi
 
 kc() {
   docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/lonk-kcadm.config
@@ -71,11 +102,9 @@ kc create clients -r lonk -f - >/dev/null <<JSON
   "standardFlowEnabled": false,
   "implicitFlowEnabled": false,
   "directAccessGrantsEnabled": false,
-  "clientAuthenticatorType": "client-jwt",
+  "clientAuthenticatorType": "$authenticator",
   "attributes": {
-    "use.jwks.string": "true",
-    "jwks.string": "$jwks_string",
-    "dpop.bound.access.tokens": "true"
+    $attributes
   },
   "protocolMappers": [
     {
@@ -107,4 +136,4 @@ JSON
 
 kc add-roles -r lonk --uusername "service-account-$name" --rolename "$role" >/dev/null
 
-echo "registered machine client '$name' with role $role"
+echo "registered machine client '$name' with role $role, authenticating with $how"

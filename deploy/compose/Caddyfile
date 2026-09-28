@@ -1,0 +1,35 @@
+# TLS front for the mTLS overlay (compose.mtls.yml). Caddy terminates TLS for
+# both services, verifies a client certificate when one is offered, and passes
+# it on in a header. Clients without a certificate still connect: DPoP clients
+# and browsers do not need one.
+{
+	# Certificates come from make-certs.sh, not an ACME CA.
+	auto_https off
+}
+
+(tls_with_optional_client_cert) {
+	tls /certs/server.pem /certs/server.key {
+		client_auth {
+			mode verify_if_given
+			trust_pool file /certs/ca.pem
+		}
+	}
+}
+
+# Keycloak
+:8443 {
+	import tls_with_optional_client_cert
+	reverse_proxy keycloak:8080 {
+		# Always set, so a client cannot supply this header itself: without a
+		# verified certificate the value is empty.
+		header_up SSL_CLIENT_CERT {http.request.tls.client.certificate_der_base64}
+	}
+}
+
+# lonkd
+:8444 {
+	import tls_with_optional_client_cert
+	reverse_proxy lonkd:8000 {
+		header_up X-Client-Cert {http.request.tls.client.certificate_der_base64}
+	}
+}
