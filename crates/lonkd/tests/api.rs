@@ -349,3 +349,117 @@ fn expiry_out_of_range_is_rejected() {
     .dispatch();
   assert_eq!(res.status(), Status::Created);
 }
+
+fn post(client: &Client, body: &str) -> (Status, serde_json::Value) {
+  let res = client
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(body.to_string())
+    .dispatch();
+  (res.status(), res.into_json().expect("json body"))
+}
+
+fn location(client: &Client, id: &str) -> String {
+  let res = client.get(format!("/{id}")).dispatch();
+  assert_eq!(res.status(), Status::SeeOther);
+  res.headers().get_one("Location").unwrap().to_string()
+}
+
+#[test]
+fn ref_appends_the_slug_to_the_destination() {
+  let client = client();
+  let (status, body) = post(&client, r#"{"url": "https://example.com/a", "ref": true}"#);
+  assert_eq!(status, Status::Created);
+  assert_eq!(body["ref"], "lonk");
+  assert_eq!(body["url"], "https://example.com/a");
+  let id = body["id"].as_str().unwrap();
+  assert_eq!(
+    location(&client, id),
+    format!("https://example.com/a?lonk={id}")
+  );
+
+  // A name chosen for this link; existing query and fragment are kept.
+  let (_, body) = post(
+    &client,
+    r#"{"url": "https://example.com/a?x=1&y=a%20b#top", "ref": "via"}"#,
+  );
+  assert_eq!(body["ref"], "via");
+  let id = body["id"].as_str().unwrap();
+  assert_eq!(
+    location(&client, id),
+    format!("https://example.com/a?x=1&y=a%20b&via={id}#top")
+  );
+}
+
+#[test]
+fn ref_is_off_unless_asked_for() {
+  let client = client();
+  for body in [
+    r#"{"url": "https://example.com/a?x=1"}"#,
+    r#"{"url": "https://example.com/a?x=1", "ref": false}"#,
+  ] {
+    let (status, body) = post(&client, body);
+    assert_eq!(status, Status::Created);
+    assert!(body.get("ref").is_none());
+    assert_eq!(
+      location(&client, body["id"].as_str().unwrap()),
+      "https://example.com/a?x=1"
+    );
+  }
+}
+
+#[test]
+fn ref_rejects_bad_names_and_clashes() {
+  let client = client();
+  for body in [
+    r#"{"url": "https://example.com/a", "ref": "a b"}"#,
+    r#"{"url": "https://example.com/a", "ref": "a&b=c"}"#,
+    r#"{"url": "https://example.com/a", "ref": ""}"#,
+    r#"{"url": "https://example.com/a?lonk=mine", "ref": true}"#,
+    r#"{"url": "https://example.com/a?via=mine", "ref": "via"}"#,
+  ] {
+    let (status, reply) = post(&client, body);
+    assert_eq!(status, Status::BadRequest, "{body}");
+    assert!(!reply["error"].as_str().unwrap().is_empty());
+  }
+  // A clash is only with the name in use.
+  let (status, _) = post(
+    &client,
+    r#"{"url": "https://example.com/a?lonk=mine", "ref": "via"}"#,
+  );
+  assert_eq!(status, Status::Created);
+}
+
+#[test]
+fn the_server_wide_ref_name_is_a_setting() {
+  let settings = lonkd::Settings {
+    ref_param: "from".to_string(),
+    ..lonkd::Settings::default()
+  };
+  let client = Client::tracked(lonkd::rocket_app_with(":memory:", None, settings)).unwrap();
+  let (_, body) = post(&client, r#"{"url": "https://example.com/a", "ref": true}"#);
+  assert_eq!(body["ref"], "from");
+  let id = body["id"].as_str().unwrap();
+  assert_eq!(
+    location(&client, id),
+    format!("https://example.com/a?from={id}")
+  );
+}
+
+#[test]
+fn metadata_is_refused_and_lookup_is_absent_while_auth_is_off() {
+  let client = client();
+  let (status, body) = post(
+    &client,
+    r#"{"url": "https://example.com/a", "metadata": {"order": 7}}"#,
+  );
+  assert_eq!(status, Status::BadRequest);
+  assert_eq!(body["error"], "metadata needs authentication to be on");
+
+  let (_, body) = post(&client, r#"{"url": "https://example.com/a"}"#);
+  let id = body["id"].as_str().unwrap();
+  assert_eq!(
+    client.get(format!("/api/links/{id}")).dispatch().status(),
+    Status::NotFound
+  );
+}
