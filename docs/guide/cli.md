@@ -36,6 +36,14 @@ The base URL is validated (must parse as `http://`/`https://`, and must
 not carry a query string or fragment) and trimmed of a trailing slash
 before saving.
 
+**Private CA:** if the server's certificate is signed by a CA your system
+doesn't know, name it once and the profile trusts it for the server and for
+its token issuer:
+
+```bash
+lonk setup https://lonk.internal.example --cacert ca.pem
+```
+
 **Interactive first run:** if you shorten a URL (or run `lonk status`)
 before ever running `setup`, and no `default` profile exists, and stdin
 is a terminal, `lonk` prompts once instead of failing — any command that
@@ -200,6 +208,18 @@ its login.
 
 On the [bundled Compose stack](auth.md#registering-a-machine), registering
 the key is `./add-machine.sh build-server machine.pub.jwk`.
+
+**With a TLS client certificate instead.** Where machines already have
+client certificates, skip `keygen` and log in with the certificate:
+
+```bash
+lonk login --client-id build-server --cert build-server.pem --key build-server.key
+```
+
+The profile records the two file paths (as absolute paths) and presents the
+certificate on every request; the files must stay where they are. See
+[Client certificates](auth.md#client-certificates-mtls) for the server
+side.
 
 Interactive login for people (`lonk login` with no `--client-id`) is not
 available yet.
