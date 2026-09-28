@@ -17,6 +17,9 @@ pub struct Profile {
   /// Token issuer pinned at login.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub issuer: Option<String>,
+  /// A person logged in through a browser, as opposed to a machine client.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub interactive: bool,
   /// Extra CA certificate (PEM file) to trust for this server and its issuer.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub ca_cert: Option<String>,
@@ -34,6 +37,7 @@ impl Profile {
       base_url,
       client_id: None,
       issuer: None,
+      interactive: false,
       ca_cert: None,
       client_cert: None,
       client_key: None,
@@ -44,6 +48,7 @@ impl Profile {
   pub fn log_out(&mut self) {
     self.client_id = None;
     self.issuer = None;
+    self.interactive = false;
     self.client_cert = None;
     self.client_key = None;
   }
@@ -102,6 +107,7 @@ mod tests {
         base_url: "https://links.corp.example".into(),
         client_id: Some("build-server".into()),
         issuer: Some("https://id.corp.example/realms/lonk".into()),
+        interactive: true,
         ca_cert: Some("/etc/lonk/ca.pem".into()),
         client_cert: Some("/etc/lonk/client.pem".into()),
         client_key: Some("/etc/lonk/client.key".into()),

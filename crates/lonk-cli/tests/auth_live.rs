@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT_AUTH: u16 = 8921;
 const PORT_OPEN: u16 = 8922;
+const PORT_PEOPLE: u16 = 8924;
 
 struct ServerGuard(Child);
 
@@ -96,6 +97,20 @@ mod base64_decode {
 struct Issuer {
   url: String,
   token_requests: Arc<AtomicUsize>,
+  people: Arc<People>,
+}
+
+/// The stub's state for browser logins. Its one person is `alice`.
+#[derive(Default)]
+struct People {
+  /// Polls of the device code so far; the first is answered "pending".
+  polls: AtomicUsize,
+  /// The person refuses the login in the browser.
+  deny: AtomicBool,
+  /// The login has been revoked: refresh tokens stop working.
+  revoked: AtomicBool,
+  /// The one refresh token currently valid, and the key it is bound to.
+  refresh: Mutex<Option<(String, String)>>,
 }
 
 /// Starts the stub issuer on an ephemeral port. Clients named `revoked` are
@@ -104,7 +119,8 @@ fn start_issuer() -> Issuer {
   let listener = TcpListener::bind("127.0.0.1:0").expect("bind issuer");
   let url = format!("http://{}", listener.local_addr().unwrap());
   let token_requests = Arc::new(AtomicUsize::new(0));
-  let (issuer_url, counter) = (url.clone(), token_requests.clone());
+  let people = Arc::new(People::default());
+  let (issuer_url, counter, state) = (url.clone(), token_requests.clone(), people.clone());
   let signing_key = TestKey::generate("stub-issuer-key");
 
   std::thread::spawn(move || {
@@ -138,12 +154,20 @@ fn start_issuer() -> Issuer {
         "/.well-known/openid-configuration" => (
           200,
           json!({"issuer": issuer_url, "token_endpoint": format!("{issuer_url}/token"),
+                 "device_authorization_endpoint": format!("{issuer_url}/device"),
                  "jwks_uri": format!("{issuer_url}/certs")}),
+        ),
+        "/device" => (
+          200,
+          json!({"device_code": "device-code-1", "user_code": "WDJB-MJHT",
+                 "verification_uri": format!("{issuer_url}/activate"),
+                 "verification_uri_complete": format!("{issuer_url}/activate?user_code=WDJB-MJHT"),
+                 "interval": 1, "expires_in": 60}),
         ),
         "/certs" => (200, jwks(&[&signing_key])),
         "/token" => {
           counter.fetch_add(1, Ordering::SeqCst);
-          token_reply(&issuer_url, &signing_key, &body, dpop.as_deref())
+          token_reply(&issuer_url, &signing_key, &state, &body, dpop.as_deref())
         }
         _ => (404, json!({"error": "not found"})),
       };
@@ -158,10 +182,91 @@ fn start_issuer() -> Issuer {
   Issuer {
     url,
     token_requests,
+    people,
   }
 }
 
-fn token_reply(issuer: &str, key: &TestKey, form: &str, dpop: Option<&str>) -> (u16, Value) {
+/// The key a DPoP proof for the stub's token endpoint was signed with.
+fn proof_thumbprint(issuer: &str, dpop: Option<&str>) -> Result<String, &'static str> {
+  let proof = dpop.ok_or("DPoP proof is missing")?;
+  let proof_header = b64_json(proof.split('.').next().unwrap_or(""));
+  let proof_claims = b64_json(proof.split('.').nth(1).unwrap_or(""));
+  if proof_claims["htu"] != format!("{issuer}/token") || proof_claims["htm"] != "POST" {
+    return Err("DPoP proof is for another request");
+  }
+  jwk_thumbprint(&proof_header["jwk"]).ok_or("DPoP proof has no usable jwk")
+}
+
+/// Answers the two grants a person's login uses. Access tokens last 20 s,
+/// inside the CLI's renewal margin, so every CLI run has to refresh.
+fn person_reply(
+  issuer: &str,
+  key: &TestKey,
+  people: &People,
+  grant: &str,
+  field: &dyn Fn(&str) -> Option<String>,
+  dpop: Option<&str>,
+) -> (u16, Value) {
+  let refuse = |error: &str| (400, json!({"error": error}));
+  if field("client_id").as_deref() != Some("lonk-cli") {
+    return refuse("invalid_client");
+  }
+  let jkt = match proof_thumbprint(issuer, dpop) {
+    Ok(jkt) => jkt,
+    Err(why) => {
+      return (
+        400,
+        json!({"error": "invalid_dpop_proof", "error_description": why}),
+      )
+    }
+  };
+  let mut refresh = people.refresh.lock().unwrap();
+  if grant == "refresh_token" {
+    let presented = field("refresh_token").unwrap_or_default();
+    let current = refresh.clone();
+    let valid = current.is_some_and(|(token, bound)| token == presented && bound == jkt);
+    if !valid || people.revoked.load(Ordering::SeqCst) {
+      return refuse("invalid_grant");
+    }
+  } else {
+    if field("device_code").as_deref() != Some("device-code-1") {
+      return refuse("invalid_grant");
+    }
+    if people.deny.load(Ordering::SeqCst) {
+      return refuse("access_denied");
+    }
+    if people.polls.fetch_add(1, Ordering::SeqCst) == 0 {
+      return refuse("authorization_pending");
+    }
+  }
+  // Rotate: each refresh token works once.
+  let next = format!("refresh-{}", people.polls.fetch_add(1, Ordering::SeqCst));
+  *refresh = Some((next.clone(), jkt.clone()));
+  let token = access_token(
+    key,
+    &token_claims(
+      issuer,
+      "lonk-api",
+      "alice",
+      "lonk-cli",
+      &["lonk-user"],
+      &jkt,
+    ),
+  );
+  (
+    200,
+    json!({"access_token": token, "token_type": "DPoP", "expires_in": 20,
+           "refresh_token": next}),
+  )
+}
+
+fn token_reply(
+  issuer: &str,
+  key: &TestKey,
+  people: &People,
+  form: &str,
+  dpop: Option<&str>,
+) -> (u16, Value) {
   let field = |name: &str| {
     form
       .split('&')
@@ -175,8 +280,16 @@ fn token_reply(issuer: &str, key: &TestKey, form: &str, dpop: Option<&str>) -> (
       json!({"error": "invalid_request", "error_description": why}),
     )
   };
-  if field("grant_type").as_deref() != Some("client_credentials") {
-    return bad("wrong grant_type");
+  match field("grant_type").as_deref() {
+    Some("client_credentials") => {}
+    Some("refresh_token") => {
+      return person_reply(issuer, key, people, "refresh_token", &field, dpop)
+    }
+    // urn:ietf:params:oauth:grant-type:device_code, form-encoded.
+    Some(grant) if grant.ends_with("device_code") => {
+      return person_reply(issuer, key, people, "device_code", &field, dpop)
+    }
+    _ => return bad("wrong grant_type"),
   }
   let Some(assertion) = field("client_assertion") else {
     return bad("no client_assertion");
@@ -192,16 +305,9 @@ fn token_reply(issuer: &str, key: &TestKey, form: &str, dpop: Option<&str>) -> (
       json!({"error": "invalid_client", "error_description": "Client disabled"}),
     );
   }
-  let Some(proof) = dpop else {
-    return bad("DPoP proof is missing");
-  };
-  let proof_header = b64_json(proof.split('.').next().unwrap_or(""));
-  let proof_claims = b64_json(proof.split('.').nth(1).unwrap_or(""));
-  if proof_claims["htu"] != format!("{issuer}/token") || proof_claims["htm"] != "POST" {
-    return bad("DPoP proof is for another request");
-  }
-  let Some(jkt) = jwk_thumbprint(&proof_header["jwk"]) else {
-    return bad("DPoP proof has no usable jwk");
+  let jkt = match proof_thumbprint(issuer, dpop) {
+    Ok(jkt) => jkt,
+    Err(why) => return bad(why),
   };
   let role = if client == "ops" {
     "lonk-admin"
@@ -274,11 +380,9 @@ fn machine_login_end_to_end() {
   assert!(err.contains("requires login"), "{err}");
   assert!(err.contains("lonk login"), "{err}");
 
-  // Login needs a key, and for now a client id.
+  // A machine login needs a key.
   let err = cli.fails(&["login", "--client-id", "build-server"], 1);
   assert!(err.contains("lonk keygen"), "{err}");
-  let err = cli.fails(&["login"], 1);
-  assert!(err.contains("--client-id"), "{err}");
 
   // keygen prints the public JWK and keeps the private key to its owner.
   let jwk: Value = serde_json::from_str(&cli.ok(&["keygen"])).unwrap();
@@ -436,4 +540,71 @@ fn server_without_auth_needs_no_login_and_says_so() {
   assert!(err.contains("authentication is off"), "{err}");
   let err = cli.fails(&["rm", short.trim()], 1);
   assert!(err.contains("authentication is off"), "{err}");
+}
+
+#[test]
+fn browser_login_end_to_end() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_PEOPLE, Some(&issuer.url));
+  let base = base(PORT_PEOPLE);
+  let cli = Cli::new();
+  cli.ok(&["setup", &base]);
+
+  // Refused in the browser: nothing is recorded.
+  issuer.people.deny.store(true, Ordering::SeqCst);
+  let err = cli.fails(&["login"], 2);
+  assert!(err.contains("denied"), "{err}");
+  let config = || std::fs::read_to_string(cli.dir.path().join("config.toml")).unwrap();
+  assert!(!config().contains("client_id"), "{}", config());
+  issuer.people.deny.store(false, Ordering::SeqCst);
+
+  // Confirmed: the CLI shows where to go, waits through "pending", and
+  // records a login with no client id typed by the user.
+  let out = cli.run(&["login"]);
+  let stderr = String::from_utf8(out.stderr).unwrap();
+  assert_eq!(out.status.code(), Some(0), "{stderr}");
+  assert!(
+    stderr.contains(&format!("{}/activate?user_code=WDJB-MJHT", issuer.url)),
+    "{stderr}"
+  );
+  assert!(stderr.contains("WDJB-MJHT"), "{stderr}");
+  assert!(stderr.contains("logged in"), "{stderr}");
+  assert!(config().contains("interactive = true"), "{}", config());
+  assert!(
+    config().contains("client_id = \"lonk-cli\""),
+    "{}",
+    config()
+  );
+  assert!(cli.dir.path().join("keys").join("default.pem").exists());
+
+  // Every run renews the short-lived token with the refresh token, which
+  // the issuer rotates each time.
+  let tokens =
+    || std::fs::read_to_string(cli.dir.path().join("tokens").join("default.json")).unwrap();
+  let before = tokens();
+  let requests = issuer.token_requests.load(Ordering::SeqCst);
+  let short = cli.ok(&["https://example.com/from-a-person"]);
+  assert!(short.trim().starts_with(&base), "{short}");
+  assert_eq!(issuer.token_requests.load(Ordering::SeqCst), requests + 1);
+  assert_ne!(tokens(), before);
+  let listed = cli.ok(&["list"]);
+  assert!(
+    listed.contains("https://example.com/from-a-person"),
+    "{listed}"
+  );
+
+  // Revoked at the issuer: the next run says so and the login is dropped.
+  issuer.people.revoked.store(true, Ordering::SeqCst);
+  let err = cli.fails(&["list"], 2);
+  assert!(
+    err.contains("has ended") && err.contains("lonk login"),
+    "{err}"
+  );
+  assert!(!cli.dir.path().join("tokens").join("default.json").exists());
+
+  // Logging out forgets the login but keeps the server.
+  cli.ok(&["logout"]);
+  assert!(!config().contains("interactive"), "{}", config());
+  assert!(config().contains(&base), "{}", config());
 }
