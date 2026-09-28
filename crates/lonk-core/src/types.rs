@@ -84,6 +84,15 @@ pub struct LinkSummary {
   pub ref_param: Option<String>,
 }
 
+/// `GET /api/whoami`: the caller as the server sees them.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct Whoami {
+  pub sub: String,
+  pub client: String,
+  /// The lonk roles the caller holds; other roles in the token are left out.
+  pub roles: Vec<String>,
+}
+
 /// `GET /api/links/<id>`: a list row plus the link's metadata.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct LinkDetail {

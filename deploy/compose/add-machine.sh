@@ -95,14 +95,18 @@ else
   how="its key"
 fi
 
+# One admin session per run, so two of these scripts can run at once, and
+# nothing of it is left behind in the container.
+kcconfig=/tmp/lonk-kcadm.$$.config
+trap 'docker compose exec -T keycloak rm -f "$kcconfig" >/dev/null 2>&1 || true' EXIT
 kc() {
-  docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/lonk-kcadm.config
+  docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" --config "$kcconfig"
 }
 
 # Log in with the bootstrap admin, using the credentials already in the container.
 if ! out=$(docker compose exec -T keycloak sh -c '/opt/keycloak/bin/kcadm.sh config credentials \
-  --config /tmp/lonk-kcadm.config --server http://localhost:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' 2>&1); then
+  --config "$1" --server http://localhost:8080 --realm master \
+  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' sh "$kcconfig" 2>&1); then
   echo "$out" >&2
   echo "add-machine: could not log in to Keycloak as the bootstrap admin" >&2
   exit 1

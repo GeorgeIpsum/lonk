@@ -11,7 +11,9 @@ use rocket::State;
 use crate::db::{gen_slug, Db, Extras, ListFilter, Owner};
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
-use lonk_core::types::{CreateLinkReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp};
+use lonk_core::types::{
+  CreateLinkReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp, Whoami,
+};
 use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
 #[derive(Serialize)]
@@ -407,6 +409,33 @@ pub fn get_link(
   } else {
     Err(not_found())
   }
+}
+
+/// Who the caller is and which lonk roles they hold, so a UI can show what
+/// they may do. It decides nothing: every route checks for itself.
+/// Not available while auth is off.
+#[rocket::get("/api/whoami")]
+pub fn whoami(
+  auth: &State<Auth>,
+  gate: Result<ReadAccess, AuthError>,
+) -> Result<NoStore<Json<Whoami>>, ApiError> {
+  let Access::Principal(who) = admit(gate.map(|read| read.0), auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  let lonk_roles = [
+    lonkd_auth::ROLE_USER,
+    lonkd_auth::ROLE_ADMIN,
+    lonkd_auth::ROLE_READER,
+  ];
+  Ok(NoStore(Json(Whoami {
+    roles: lonk_roles
+      .iter()
+      .filter(|role| who.roles.iter().any(|held| held == *role))
+      .map(|role| role.to_string())
+      .collect(),
+    sub: who.sub,
+    client: who.client_id,
+  })))
 }
 
 /// RFC 9728 metadata telling clients which issuer to get tokens from.

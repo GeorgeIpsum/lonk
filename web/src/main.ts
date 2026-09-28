@@ -1,5 +1,11 @@
 import './style.css';
-import { createClient, LonkError, type HeaderPair, type LinkSummary } from 'lonk-client';
+import {
+  createClient,
+  LonkError,
+  type HeaderPair,
+  type LinkDetail,
+  type LinkSummary,
+} from 'lonk-client';
 import { SignedOutError, startAuth, type Auth } from './auth';
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -21,11 +27,26 @@ const signOut = $<HTMLButtonElement>('#sign-out');
 const mine = $('#mine');
 const links = $<HTMLUListElement>('#links');
 const noLinks = $('#no-links');
+const intro = $('#intro');
+const advanced = $('#advanced');
+const mineTitle = $('#mine-title');
+const scope = $('#scope');
+const allLinks = $<HTMLInputElement>('#all-links');
+const lookup = $('#lookup');
+const lookupForm = $<HTMLFormElement>('#lookup-form');
+const lookupId = $<HTMLInputElement>('#lookup-id');
+const lookupResult = $('#lookup-result');
 
 // `auth` stays null on a server with auth off, where everything below
 // behaves as it always has.
 let auth: Auth | null = null;
 let client = createClient();
+// The signed-in person's lonk roles, as the server reports them. They only
+// decide what the page shows; the server checks every request itself.
+let roles: string[] = [];
+const isAdmin = () => roles.includes('lonk-admin');
+const isReader = () => roles.includes('lonk-reader');
+const canCreate = () => isAdmin() || roles.includes('lonk-user');
 
 function showError(err: unknown) {
   error.textContent = err instanceof Error ? err.message : 'Something went wrong.';
@@ -37,11 +58,25 @@ function renderAccount() {
   if (!auth) return;
   const user = auth.user();
   account.hidden = false;
-  who.textContent = user ? `Signed in as ${user}` : 'Sign in to create links.';
+  // Three views: someone who creates links (as before), an admin (who also
+  // sees everyone's links and their metadata), and a reader (who can only
+  // look a link up).
+  const creator = user === null || canCreate();
+  const label = isAdmin() ? ' (admin)' : !creator && isReader() ? ' (read-only)' : '';
+  who.textContent = user ? `Signed in as ${user}${label}` : 'Sign in to create links.';
   signIn.hidden = user !== null;
   signOut.hidden = user === null;
   submit.disabled = user === null;
-  mine.hidden = user === null;
+  form.hidden = !creator;
+  advanced.hidden = !creator;
+  intro.textContent = creator
+    ? 'Paste a long URL, get a short one — with a QR code.'
+    : 'Look up where a short link goes.';
+  if (!creator) result.hidden = true;
+  mine.hidden = user === null || !canCreate();
+  scope.hidden = !isAdmin();
+  lookup.hidden = user === null || !(isAdmin() || isReader());
+  if (lookup.hidden) lookupResult.hidden = true;
 }
 
 /** The session is gone (expired, revoked, or refused by the server). */
@@ -49,6 +84,8 @@ function sessionEnded(err: unknown): boolean {
   const ended = err instanceof SignedOutError || (err instanceof LonkError && err.status === 401);
   if (ended) {
     auth?.expire();
+    roles = [];
+    allLinks.checked = false;
     renderAccount();
   }
   return ended;
@@ -58,6 +95,48 @@ function sessionEnded(err: unknown): boolean {
 function localTime(utc: string): string {
   const date = new Date(`${utc.replace(' ', 'T')}Z`);
   return Number.isNaN(date.getTime()) ? `${utc} UTC` : date.toLocaleString();
+}
+
+function row(term: string, value: string | HTMLElement): HTMLElement[] {
+  const dt = document.createElement('dt');
+  dt.textContent = term;
+  const dd = document.createElement('dd');
+  dd.append(value);
+  return [dt, dd];
+}
+
+/**
+ * One link, in full. Metadata is shown to admins only, and always as text:
+ * it is whatever the link's creator stored.
+ */
+function renderDetail(detail: LinkDetail): HTMLElement {
+  const list = document.createElement('dl');
+  list.className = 'detail';
+  const anchor = document.createElement('a');
+  anchor.href = client.shortUrl(detail.id);
+  anchor.textContent = location.origin + client.shortUrl(detail.id);
+  list.append(...row('Short link', anchor), ...row('Destination', detail.url));
+  list.append(...row('Created', localTime(detail.created_at)));
+  if (detail.expires_at) {
+    const when = localTime(detail.expires_at);
+    list.append(...row('Expiry', detail.expired ? `Expired ${when}` : `Expires ${when}`));
+  }
+  if (detail.owner_client) list.append(...row('Created by', detail.owner_client));
+  if (detail.ref) list.append(...row('Adds to destination', `?${detail.ref}=${detail.id}`));
+  for (const [name, value] of detail.headers ?? []) {
+    list.append(...row('Response header', `${name}: ${value}`));
+  }
+  if (isAdmin()) {
+    if (detail.metadata === undefined) {
+      list.append(...row('Metadata', 'None'));
+    } else {
+      const pre = document.createElement('pre');
+      pre.className = 'metadata';
+      pre.textContent = JSON.stringify(detail.metadata, null, 2);
+      list.append(...row('Metadata', pre));
+    }
+  }
+  return list;
 }
 
 function renderLinks(list: LinkSummary[]) {
@@ -95,6 +174,34 @@ function renderLinks(list: LinkSummary[]) {
         item.classList.toggle('expired', link.expired === true);
         item.append(when);
       }
+      if (allLinks.checked) {
+        const owner = document.createElement('span');
+        owner.className = 'owner';
+        owner.textContent = link.owner_client ?? 'no owner';
+        item.append(owner);
+      }
+      if (isAdmin()) {
+        const details = document.createElement('button');
+        details.type = 'button';
+        details.textContent = 'Details';
+        details.setAttribute('aria-label', `Details of ${anchor.textContent}`);
+        details.addEventListener('click', async () => {
+          const open = item.querySelector('.detail');
+          if (open) {
+            open.remove();
+            return;
+          }
+          details.disabled = true;
+          try {
+            item.append(renderDetail(await client.getLink(link.id)));
+          } catch (err) {
+            if (!sessionEnded(err)) showError(err);
+          } finally {
+            details.disabled = false;
+          }
+        });
+        item.append(details);
+      }
       item.append(remove);
       return item;
     }),
@@ -102,9 +209,14 @@ function renderLinks(list: LinkSummary[]) {
 }
 
 async function refreshLinks() {
-  if (!auth?.user()) return;
+  if (!auth?.user() || !canCreate()) return;
+  const everyone = isAdmin() && allLinks.checked;
+  mineTitle.textContent = everyone ? "Everyone's links" : 'Your links';
+  noLinks.textContent = everyone
+    ? 'Nobody has created any links yet.'
+    : 'You have not created any links yet.';
   try {
-    renderLinks(await client.listLinks());
+    renderLinks(await client.listLinks(everyone ? { all: true } : {}));
   } catch (err) {
     if (!sessionEnded(err)) showError(err);
   }
@@ -161,6 +273,58 @@ $<HTMLButtonElement>('#copy').addEventListener('click', () => {
   navigator.clipboard.writeText(short.textContent ?? '');
 });
 
+allLinks.addEventListener('change', () => {
+  error.hidden = true;
+  void refreshLinks();
+});
+
+/** A bare slug, or the last path segment of a pasted short link. */
+function slugOf(input: string): string {
+  const text = input.trim();
+  try {
+    const segments = new URL(text).pathname.split('/').filter(Boolean);
+    return segments[segments.length - 1] ?? '';
+  } catch {
+    return text;
+  }
+}
+
+lookupForm.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  error.hidden = true;
+  lookupResult.hidden = true;
+  const slug = slugOf(lookupId.value);
+  try {
+    lookupResult.replaceChildren(renderDetail(await client.getLink(slug)));
+  } catch (err) {
+    if (sessionEnded(err)) return;
+    if (!(err instanceof LonkError && err.status === 404)) {
+      showError(err);
+      return;
+    }
+    const none = document.createElement('p');
+    none.className = 'hint';
+    // The server answers the same for a link that is not yours to see.
+    none.textContent = `No such link: ${slug}`;
+    lookupResult.replaceChildren(none);
+  }
+  lookupResult.hidden = false;
+});
+
+/** Ask the server which roles the signed-in person holds. */
+async function loadRoles() {
+  roles = [];
+  if (!auth?.user()) return;
+  try {
+    roles = (await client.whoami()).roles;
+  } catch (err) {
+    if (sessionEnded(err)) return;
+    // A server from before roles were reported: everyone signed in creates.
+    if (err instanceof LonkError && err.status === 404) roles = ['lonk-user'];
+    else showError(err);
+  }
+}
+
 signIn.addEventListener('click', () => {
   error.hidden = true;
   auth?.signIn().catch(showError);
@@ -181,6 +345,7 @@ async function start() {
   }
   const { headers } = auth;
   client = createClient('', { auth: headers });
+  await loadRoles();
   renderAccount();
   await refreshLinks();
 }
