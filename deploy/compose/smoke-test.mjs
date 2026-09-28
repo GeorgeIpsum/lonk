@@ -1,0 +1,212 @@
+#!/usr/bin/env node
+// End-to-end check of the compose stack: registers a throwaway machine client,
+// gets a DPoP-bound token from Keycloak, and exercises lonkd's API with it.
+//
+//   docker compose up -d --build && node smoke-test.mjs
+//
+// Needs Node 20+ and nothing else. Reads KEYCLOAK_URL and LONK_PUBLIC_URL
+// (same defaults as compose.yml). Exits non-zero on the first failed check.
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID, webcrypto as crypto } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const KEYCLOAK = (process.env.KEYCLOAK_URL ?? 'http://localhost:8080').replace(/\/+$/, '');
+const LONK = (process.env.LONK_PUBLIC_URL ?? 'http://localhost:8000').replace(/\/+$/, '');
+const ISSUER = `${KEYCLOAK}/realms/lonk`;
+const TOKEN_URL = `${ISSUER}/protocol/openid-connect/token`;
+
+const b64u = (bytes) => Buffer.from(bytes).toString('base64url');
+const now = () => Math.floor(Date.now() / 1000);
+let passed = 0;
+
+function check(what, ok, detail = '') {
+  if (!ok) {
+    console.error(`FAIL  ${what}${detail ? `: ${detail}` : ''}`);
+    process.exitCode = 1;
+    throw new Error('smoke test failed');
+  }
+  passed += 1;
+  console.log(`ok    ${what}`);
+}
+
+async function newKey(kid) {
+  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const { kty, crv, x, y } = await crypto.subtle.exportKey('jwk', pair.publicKey);
+  const jkt = createHash('sha256').update(JSON.stringify({ crv, kty, x, y })).digest('base64url');
+  return { privateKey: pair.privateKey, jwk: { kty, crv, x, y }, jkt, kid };
+}
+
+async function sign(key, header, payload) {
+  const input = `${b64u(JSON.stringify(header))}.${b64u(JSON.stringify(payload))}`;
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key.privateKey, Buffer.from(input));
+  return `${input}.${b64u(sig)}`;
+}
+
+function proof(key, method, url, accessToken) {
+  const claims = { htm: method, htu: url.split('?')[0], iat: now(), jti: randomUUID() };
+  if (accessToken) claims.ath = createHash('sha256').update(accessToken).digest('base64url');
+  return sign(key, { typ: 'dpop+jwt', alg: 'ES256', jwk: key.jwk }, claims);
+}
+
+/** client_credentials with a signed-JWT client assertion and a DPoP proof. */
+async function getToken(clientId, key) {
+  const assertion = await sign(key, { alg: 'ES256', typ: 'JWT', kid: key.kid }, {
+    iss: clientId, sub: clientId, aud: ISSUER, jti: randomUUID(), iat: now(), exp: now() + 60,
+  });
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', DPoP: await proof(key, 'POST', TOKEN_URL) },
+    body: new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+      client_assertion: assertion,
+    }),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+/** A lonkd request authenticated as `key` holding `token`. */
+async function api(key, token, method, path, body) {
+  const url = `${LONK}${path}`;
+  return fetch(url, {
+    method,
+    redirect: 'manual',
+    headers: {
+      Authorization: `DPoP ${token}`,
+      DPoP: await proof(key, method, url, token),
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body && JSON.stringify(body),
+  });
+}
+
+function script(name, ...args) {
+  return execFileSync(join(HERE, name), args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+const suffix = randomUUID().slice(0, 8);
+const machine = `smoke-${suffix}`;
+const other = `smoke-other-${suffix}`;
+const tmp = mkdtempSync(join(tmpdir(), 'lonk-smoke-'));
+const registered = [];
+
+try {
+  // --- discovery -----------------------------------------------------------
+  let res = await fetch(`${LONK}/.well-known/oauth-protected-resource`);
+  check('lonkd publishes resource metadata', res.status === 200, `status ${res.status}`);
+  const meta = await res.json();
+  check('metadata names this Keycloak realm as the issuer', meta.authorization_servers?.[0] === ISSUER,
+    JSON.stringify(meta.authorization_servers));
+
+  res = await fetch(`${LONK}/api/links`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"url":"https://example.com/"}',
+  });
+  check('anonymous link creation is refused', res.status === 401, `status ${res.status}`);
+  check('the refusal carries a DPoP challenge', (res.headers.get('www-authenticate') ?? '').startsWith('DPoP '));
+
+  // --- registration --------------------------------------------------------
+  const key = await newKey('smoke-key');
+  const keyFile = join(tmp, 'machine.jwk.json');
+  writeFileSync(keyFile, JSON.stringify({ ...key.jwk, kid: key.kid, use: 'sig', alg: 'ES256' }));
+  script('add-machine.sh', machine, keyFile);
+  registered.push(machine);
+  check('add-machine.sh registers a machine client', true);
+
+  const privateFile = join(tmp, 'private.jwk.json');
+  writeFileSync(privateFile, JSON.stringify({ ...key.jwk, d: 'bm90LWEtcmVhbC1rZXk' }));
+  let refused = false;
+  try { script('add-machine.sh', `${machine}-x`, privateFile); } catch { refused = true; }
+  check('add-machine.sh refuses a file containing a private key', refused);
+
+  // --- token ---------------------------------------------------------------
+  let tok = await getToken(machine, key);
+  check('Keycloak issues a token to the machine', tok.status === 200, JSON.stringify(tok.body));
+  const token = tok.body.access_token;
+  const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+  check('the token is DPoP-bound to the machine key', tok.body.token_type === 'DPoP' && claims.cnf?.jkt === key.jkt);
+  check('the token is addressed to lonk-api', [claims.aud].flat().includes('lonk-api'), JSON.stringify(claims.aud));
+  check('the token carries the lonk-user role', claims.roles?.includes('lonk-user'), JSON.stringify(claims.roles));
+  check('the token lives five minutes', claims.exp - claims.iat === 300, String(claims.exp - claims.iat));
+
+  // --- the API as the machine ----------------------------------------------
+  res = await api(key, token, 'POST', '/api/links', { url: 'https://example.com/smoke' });
+  check('the machine can create a link', res.status === 201, `status ${res.status} ${await res.clone().text()}`);
+  const link = await res.json();
+
+  res = await fetch(`${LONK}/${link.id}`, { redirect: 'manual' });
+  check('the short link redirects without credentials',
+    res.status === 303 && res.headers.get('location') === 'https://example.com/smoke');
+
+  res = await api(key, token, 'GET', '/api/links');
+  const mine = await res.json();
+  check('the link is listed under its owner',
+    res.status === 200 && mine.length === 1 && mine[0].id === link.id && mine[0].owner_client === machine,
+    JSON.stringify(mine));
+
+  res = await api(key, token, 'GET', `/${link.id}/status`);
+  check('the owner can probe the link', res.status === 200, `status ${res.status}`);
+
+  res = await api(key, token, 'GET', '/api/links?all=true');
+  check('a non-admin cannot list everything', res.status === 403, `status ${res.status}`);
+
+  // --- a stolen token ------------------------------------------------------
+  const body = JSON.stringify({ url: 'https://example.com/stolen' });
+  const post = (headers) => fetch(`${LONK}/api/links`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body,
+  });
+  res = await post({ Authorization: `Bearer ${token}` });
+  check('the token is refused as a plain bearer token', res.status === 401, `status ${res.status}`);
+  res = await post({ Authorization: `DPoP ${token}` });
+  check('the token is refused without a proof', res.status === 401, `status ${res.status}`);
+  const thief = await newKey('thief');
+  res = await post({ Authorization: `DPoP ${token}`, DPoP: await proof(thief, 'POST', `${LONK}/api/links`, token) });
+  check('the token is refused with another key\'s proof', res.status === 401, `status ${res.status}`);
+  const once = await proof(key, 'POST', `${LONK}/api/links`, token);
+  res = await post({ Authorization: `DPoP ${token}`, DPoP: once });
+  const replayed = await res.json();
+  check('a proof works once', res.status === 201, `status ${res.status}`);
+  res = await post({ Authorization: `DPoP ${token}`, DPoP: once });
+  check('the same proof is refused when replayed', res.status === 401, `status ${res.status}`);
+
+  // --- a second machine cannot touch the first one's links -----------------
+  const otherKey = await newKey('other-key');
+  const otherFile = join(tmp, 'other.jwk.json');
+  writeFileSync(otherFile, JSON.stringify({ ...otherKey.jwk, kid: otherKey.kid, use: 'sig', alg: 'ES256' }));
+  script('add-machine.sh', other, otherFile, '--admin');
+  registered.push(other);
+  const otherTok = (await getToken(other, otherKey)).body.access_token;
+  check('a second machine gets its own token', Boolean(otherTok));
+
+  const wrongKey = await getToken(machine, otherKey);
+  check('a machine cannot get a token with another machine\'s key', wrongKey.status >= 400, `status ${wrongKey.status}`);
+
+  // --- admin ---------------------------------------------------------------
+  res = await api(otherKey, otherTok, 'GET', '/api/links?all=true');
+  const everything = await res.json();
+  check('an admin machine can list every link',
+    res.status === 200 && everything.some((l) => l.id === link.id), `status ${res.status}`);
+
+  // --- delete --------------------------------------------------------------
+  res = await api(key, token, 'DELETE', `/api/links/${link.id}`);
+  check('the owner can delete the link', res.status === 204, `status ${res.status}`);
+  res = await fetch(`${LONK}/${link.id}`, { redirect: 'manual' });
+  check('the deleted link no longer redirects', res.status === 404, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'DELETE', `/api/links/${replayed.id}`);
+  check('an admin can delete someone else\'s link', res.status === 204, `status ${res.status}`);
+
+  // --- revocation ----------------------------------------------------------
+  script('rm-machine.sh', machine);
+  tok = await getToken(machine, key);
+  check('a disabled machine gets no new token', tok.status >= 400, `status ${tok.status}`);
+
+  console.log(`\n${passed} checks passed`);
+} finally {
+  for (const name of registered) {
+    try { script('rm-machine.sh', name, '--delete'); } catch { /* best effort */ }
+  }
+  rmSync(tmp, { recursive: true, force: true });
+}
