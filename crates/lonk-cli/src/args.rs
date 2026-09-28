@@ -41,6 +41,9 @@ pub enum Cmd {
   Setup {
     /// e.g. https://s.example.com (prompts if omitted)
     base_url: Option<String>,
+    /// Also trust this CA certificate (PEM) for the server and its token issuer
+    #[arg(long, value_name = "FILE")]
+    cacert: Option<String>,
   },
   /// Check whether a short link's destination is alive
   Status {
@@ -58,6 +61,12 @@ pub enum Cmd {
     /// Machine client to log in as, as registered with the token issuer
     #[arg(long = "client-id", value_name = "ID")]
     client_id: Option<String>,
+    /// Log in with this TLS client certificate (PEM) instead of the profile's key
+    #[arg(long, value_name = "FILE", requires = "key", requires = "client_id")]
+    cert: Option<String>,
+    /// Private key (PEM) for --cert
+    #[arg(long, value_name = "FILE", requires = "cert")]
+    key: Option<String>,
   },
   /// Forget this profile's login (the key is kept)
   Logout,
@@ -100,7 +109,9 @@ mod tests {
     let cli =
       Cli::try_parse_from(["lonk", "setup", "--profile", "work", "https://s.example"]).unwrap();
     match cli.cmd {
-      Some(Cmd::Setup { base_url }) => assert_eq!(base_url.as_deref(), Some("https://s.example")),
+      Some(Cmd::Setup { base_url, .. }) => {
+        assert_eq!(base_url.as_deref(), Some("https://s.example"))
+      }
       other => panic!("expected setup, got {other:?}"),
     }
     assert_eq!(cli.profile.as_deref(), Some("work"));
@@ -138,7 +149,12 @@ mod tests {
   fn parses_login_commands() {
     let cli = Cli::try_parse_from(["lonk", "login", "--client-id", "build-server"]).unwrap();
     match cli.cmd {
-      Some(Cmd::Login { client_id }) => assert_eq!(client_id.as_deref(), Some("build-server")),
+      Some(Cmd::Login {
+        client_id, cert, ..
+      }) => {
+        assert_eq!(client_id.as_deref(), Some("build-server"));
+        assert_eq!(cert, None);
+      }
       other => panic!("expected login, got {other:?}"),
     }
     assert!(matches!(
@@ -151,6 +167,24 @@ mod tests {
       Cli::try_parse_from(["lonk", "logout"]).unwrap().cmd,
       Some(Cmd::Logout)
     ));
+  }
+
+  #[test]
+  fn certificate_login_needs_cert_key_and_client_id_together() {
+    let ok = [
+      "lonk",
+      "login",
+      "--client-id",
+      "m",
+      "--cert",
+      "c.pem",
+      "--key",
+      "k.pem",
+    ];
+    assert!(Cli::try_parse_from(ok).is_ok());
+    assert!(Cli::try_parse_from(["lonk", "login", "--client-id", "m", "--cert", "c.pem"]).is_err());
+    assert!(Cli::try_parse_from(["lonk", "login", "--client-id", "m", "--key", "k.pem"]).is_err());
+    assert!(Cli::try_parse_from(["lonk", "login", "--cert", "c.pem", "--key", "k.pem"]).is_err());
   }
 
   #[test]

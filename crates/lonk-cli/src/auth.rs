@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Ask for a new token when the cached one has less than this left.
 const EXPIRY_MARGIN_SECS: u64 = 30;
@@ -37,12 +36,6 @@ fn unique_id() -> String {
   let mut bytes = [0u8; 16];
   OsRng.fill_bytes(&mut bytes);
   b64url(&bytes)
-}
-
-fn agent() -> ureq::Agent {
-  ureq::AgentBuilder::new()
-    .timeout(Duration::from_secs(15))
-    .build()
 }
 
 /// Profile names become file names; keep them to a safe alphabet.
@@ -215,8 +208,8 @@ impl Key {
 }
 
 // ureq's error type is large; box it so every `Result` here stays small.
-fn get_json(url: &str) -> Result<Value, Box<ureq::Error>> {
-  agent()
+fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, Box<ureq::Error>> {
+  agent
     .get(url)
     .call()
     .map_err(Box::new)?
@@ -226,9 +219,9 @@ fn get_json(url: &str) -> Result<Value, Box<ureq::Error>> {
 
 /// The issuer a lonk server wants tokens from. `Ok(None)` if the server has
 /// auth off.
-pub fn discover_issuer(base: &str) -> Result<Option<String>, String> {
+pub fn discover_issuer(agent: &ureq::Agent, base: &str) -> Result<Option<String>, String> {
   let url = format!("{base}{METADATA_PATH}");
-  match get_json(&url) {
+  match get_json(agent, &url) {
     Ok(meta) => meta["authorization_servers"][0]
       .as_str()
       .map(|s| Some(s.trim_end_matches('/').to_string()))
@@ -241,9 +234,9 @@ pub fn discover_issuer(base: &str) -> Result<Option<String>, String> {
   }
 }
 
-fn discover_token_endpoint(issuer: &str) -> Result<String, String> {
+fn discover_token_endpoint(agent: &ureq::Agent, issuer: &str) -> Result<String, String> {
   let url = format!("{issuer}/.well-known/openid-configuration");
-  let doc = get_json(&url).map_err(|e| format!("cannot read {url}: {e}"))?;
+  let doc = get_json(agent, &url).map_err(|e| format!("cannot read {url}: {e}"))?;
   doc["token_endpoint"]
     .as_str()
     .map(str::to_string)
@@ -260,26 +253,67 @@ struct TokenCache {
   expires_at: u64,
 }
 
+/// How a session proves it holds its token.
+enum Proof {
+  /// A DPoP proof signed with the profile's key, on every request.
+  Key(Key),
+  /// The TLS client certificate the session's agent presents.
+  Certificate,
+}
+
 /// A logged-in profile: everything needed to authenticate requests.
 pub struct Session {
   profile: String,
   client_id: String,
   issuer: String,
-  key: Key,
+  proof: Proof,
+  agent: ureq::Agent,
 }
 
 impl Session {
-  /// Fails if the profile has no key.
-  pub fn open(profile: &str, client_id: &str, issuer: &str) -> Result<Self, String> {
+  /// A session proving possession with the profile's key. Fails if the
+  /// profile has none.
+  pub fn with_key(
+    profile: &str,
+    client_id: &str,
+    issuer: &str,
+    agent: ureq::Agent,
+  ) -> Result<Self, String> {
     let key = Key::load(profile)?.ok_or_else(|| {
       format!("profile '{profile}' has no key; run: lonk keygen --profile {profile}")
     })?;
-    Ok(Session {
+    Ok(Self::new(
+      profile,
+      client_id,
+      issuer,
+      Proof::Key(key),
+      agent,
+    ))
+  }
+
+  /// A session whose `agent` presents a TLS client certificate.
+  pub fn with_certificate(
+    profile: &str,
+    client_id: &str,
+    issuer: &str,
+    agent: ureq::Agent,
+  ) -> Self {
+    Self::new(profile, client_id, issuer, Proof::Certificate, agent)
+  }
+
+  fn new(profile: &str, client_id: &str, issuer: &str, proof: Proof, agent: ureq::Agent) -> Self {
+    Session {
       profile: profile.to_string(),
       client_id: client_id.to_string(),
       issuer: issuer.trim_end_matches('/').to_string(),
-      key,
-    })
+      proof,
+      agent,
+    }
+  }
+
+  /// The agent requests of this session must go through.
+  pub fn agent(&self) -> &ureq::Agent {
+    &self.agent
   }
 
   fn cached(&self) -> Option<TokenCache> {
@@ -299,21 +333,29 @@ impl Session {
     endpoint: &str,
     nonce: Option<&str>,
   ) -> Result<ureq::Response, Box<ureq::Error>> {
-    agent()
-      .post(endpoint)
-      .set("DPoP", &self.key.proof("POST", endpoint, None, nonce))
-      .send_form(&[
+    let request = self.agent.post(endpoint);
+    match &self.proof {
+      // private_key_jwt client authentication plus a DPoP proof.
+      Proof::Key(key) => request
+        .set("DPoP", &key.proof("POST", endpoint, None, nonce))
+        .send_form(&[
+          ("grant_type", "client_credentials"),
+          (
+            "client_assertion_type",
+            "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+          ),
+          (
+            "client_assertion",
+            &key.client_assertion(&self.client_id, &self.issuer),
+          ),
+        ]),
+      // tls_client_auth: the certificate on the connection is the credential.
+      Proof::Certificate => request.send_form(&[
         ("grant_type", "client_credentials"),
-        (
-          "client_assertion_type",
-          "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
-        ),
-        (
-          "client_assertion",
-          &self.key.client_assertion(&self.client_id, &self.issuer),
-        ),
-      ])
-      .map_err(Box::new)
+        ("client_id", &self.client_id),
+      ]),
+    }
+    .map_err(Box::new)
   }
 
   fn fetch_token(&self, endpoint: &str) -> Result<TokenCache, String> {
@@ -352,15 +394,36 @@ impl Session {
     let access_token = body["access_token"]
       .as_str()
       .ok_or("token response has no access_token")?;
-    if !body["token_type"]
-      .as_str()
-      .is_some_and(|t| t.eq_ignore_ascii_case("DPoP"))
-    {
-      return Err(format!(
-        "the issuer gave client '{}' a token that is not DPoP-bound; \
-         turn on \"Require DPoP bound tokens\" for it",
-        self.client_id
-      ));
+    // Catch a misconfigured client here, where the fix can be named,
+    // rather than as an unexplained 401 from the server later.
+    match &self.proof {
+      Proof::Key(_) => {
+        if !body["token_type"]
+          .as_str()
+          .is_some_and(|t| t.eq_ignore_ascii_case("DPoP"))
+        {
+          return Err(format!(
+            "the issuer gave client '{}' a token that is not DPoP-bound; \
+             turn on \"Require DPoP bound tokens\" for it",
+            self.client_id
+          ));
+        }
+      }
+      Proof::Certificate => {
+        let bound = access_token
+          .split('.')
+          .nth(1)
+          .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+          .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+          .is_some_and(|claims| claims["cnf"]["x5t#S256"].is_string());
+        if !bound {
+          return Err(format!(
+            "the issuer gave client '{}' a token that is not bound to its certificate; \
+             turn on certificate-bound access tokens for it",
+            self.client_id
+          ));
+        }
+      }
     }
     Ok(TokenCache {
       issuer: self.issuer.clone(),
@@ -381,7 +444,7 @@ impl Session {
     }
     let endpoint = match cached {
       Some(cache) => cache.token_endpoint,
-      None => discover_token_endpoint(&self.issuer)?,
+      None => discover_token_endpoint(&self.agent, &self.issuer)?,
     };
     let fresh = self.fetch_token(&endpoint)?;
     let json = serde_json::to_vec(&fresh).map_err(|e| e.to_string())?;
@@ -389,11 +452,16 @@ impl Session {
     Ok(fresh.access_token)
   }
 
-  /// The `Authorization` and `DPoP` header values for one request.
-  pub fn headers(&self, method: &str, url: &str) -> Result<(String, String), String> {
+  /// The headers that authenticate one request.
+  pub fn headers(&self, method: &str, url: &str) -> Result<Vec<(&'static str, String)>, String> {
     let token = self.token()?;
-    let proof = self.key.proof(method, url, Some(&token), None);
-    Ok((format!("DPoP {token}"), proof))
+    Ok(match &self.proof {
+      Proof::Key(key) => {
+        let proof = key.proof(method, url, Some(&token), None);
+        vec![("Authorization", format!("DPoP {token}")), ("DPoP", proof)]
+      }
+      Proof::Certificate => vec![("Authorization", format!("Bearer {token}"))],
+    })
   }
 }
 
