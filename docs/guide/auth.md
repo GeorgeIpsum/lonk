@@ -25,10 +25,9 @@ so that there is no shared secret to leak and rotate.
 - Every link records who created it. Callers manage only their own links;
   admins manage all of them.
 
-> **Status.** The server and the `lonk` CLI are complete for machine
-> clients, with either kind of token. The bundled web UI cannot log in yet,
-> so with auth on it can follow links but not create them, and the CLI has
-> no interactive login for people.
+People sign in through a browser, in the bundled web UI or with
+`lonk login`. Machines authenticate with a key or a certificate of their
+own and never see a password.
 
 ## What changes when auth is on
 
@@ -74,6 +73,42 @@ node smoke-test.mjs
 It registers two throwaway machine clients, gets tokens, creates, lists,
 probes and deletes links, confirms that stolen and replayed credentials are
 refused, and cleans up after itself.
+
+## Adding a person
+
+From `deploy/compose/` on the host running the stack:
+
+```bash
+./add-user.sh alice              # role: lonk-user
+./add-user.sh root-ops --admin   # role: lonk-admin
+```
+
+The script prints a temporary password. On first sign-in Keycloak has the
+person replace it and fill in their name and email.
+
+- **Web UI.** With auth on, the page shows **Sign in**. It sends the
+  browser to Keycloak and back (authorization code with PKCE), then lists
+  the person's own links with a delete button next to each. The page signs
+  its requests with a key the browser holds but script cannot export, so a
+  token lifted from the page is useless elsewhere. The session lasts for
+  the browser tab.
+- **CLI.** `lonk login` prints a Keycloak page and a short code; the person
+  confirms it in any browser, on any device. See
+  [The `lonk` CLI](cli.md#logging-in).
+
+To cut a person off:
+
+```bash
+./rm-user.sh alice               # disable and end sessions; --delete removes the account
+```
+
+As with machines, a token already issued keeps working until it expires
+(five minutes at most), and the person's links keep redirecting.
+
+You can also manage people in Keycloak's admin console (realm `lonk`,
+**Users**), which is where to connect an existing directory or single
+sign-on. Whoever should use lonk needs the `lonk-user` or `lonk-admin`
+realm role.
 
 ## Registering a machine
 
@@ -252,8 +287,9 @@ for that request.
 A token with neither role is refused with `403`, so sharing the Keycloak
 realm with other applications does not hand their users link creation.
 
-The owner of a link is the token's `sub`: for a machine, the id of its
-service account. The client name is stored alongside it and returned as
+The owner of a link is the token's `sub`: a person's Keycloak user id, or
+for a machine the id of its service account. A person owns the same links
+whether they made them in the web UI or with the CLI. The client name is stored alongside it and returned as
 `owner_client`.
 
 ```
