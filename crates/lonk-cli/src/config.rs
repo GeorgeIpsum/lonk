@@ -33,6 +33,11 @@ pub struct Profile {
   /// otherwise, e.g. "30d". Absent: they never expire.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires: Option<String>,
+  /// Whether links made with this profile carry their slug to the
+  /// destination unless `--ref`/`--no-ref` says otherwise: `true` for the
+  /// server's parameter name, or a name. Absent: they do not.
+  #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+  pub ref_param: Option<lonk_core::metadata::RefSetting>,
 }
 
 impl Profile {
@@ -46,6 +51,7 @@ impl Profile {
       client_cert: None,
       client_key: None,
       expires: None,
+      ref_param: None,
     }
   }
 
@@ -117,6 +123,7 @@ mod tests {
         client_cert: Some("/etc/lonk/client.pem".into()),
         client_key: Some("/etc/lonk/client.key".into()),
         expires: Some("30d".into()),
+        ref_param: Some(lonk_core::metadata::RefSetting::Name("via".into())),
       },
     );
     cfg.save(&path).unwrap();
@@ -145,6 +152,27 @@ mod tests {
     assert!(!std::fs::read_to_string(&path)
       .unwrap()
       .contains("client_id"));
+  }
+
+  #[test]
+  fn ref_default_is_true_or_a_name() {
+    use lonk_core::metadata::RefSetting;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    for (toml, expected) in [
+      ("ref = true", RefSetting::On(true)),
+      ("ref = \"via\"", RefSetting::Name("via".into())),
+    ] {
+      std::fs::write(
+        &path,
+        format!("[profiles.default]\nbase_url = \"https://s.example.com\"\n{toml}\n"),
+      )
+      .unwrap();
+      let cfg = Config::load(&path).unwrap();
+      assert_eq!(cfg.profiles["default"].ref_param, Some(expected));
+      cfg.save(&path).unwrap();
+      assert!(std::fs::read_to_string(&path).unwrap().contains(toml));
+    }
   }
 
   #[test]
