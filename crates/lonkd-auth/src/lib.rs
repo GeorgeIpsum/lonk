@@ -1,7 +1,9 @@
 //! OAuth 2.0 resource-server checks for `lonkd`: a signed access token from a
 //! trusted issuer, bound to a key the caller proves possession of (DPoP,
-//! RFC 9449), carrying a lonk role. Knows nothing about links.
+//! RFC 9449) or to its TLS client certificate (RFC 8705), carrying a lonk
+//! role. Knows nothing about links.
 
+pub mod cert;
 pub mod dpop;
 pub mod keys;
 #[cfg(any(test, feature = "test-util"))]
@@ -52,6 +54,9 @@ pub struct AuthConfig {
   pub clock_skew_secs: u64,
   pub web_client_id: String,
   pub cli_client_id: String,
+  /// Request header in which a trusted reverse proxy forwards the verified
+  /// TLS client certificate. `None`: certificate-bound tokens are refused.
+  pub mtls_cert_header: Option<String>,
 }
 
 impl AuthConfig {
@@ -88,6 +93,7 @@ impl AuthConfig {
       clock_skew_secs: 30,
       web_client_id: get("LONK_OIDC_WEB_CLIENT_ID").unwrap_or_else(|| "lonk-web".into()),
       cli_client_id: get("LONK_OIDC_CLI_CLIENT_ID").unwrap_or_else(|| "lonk-cli".into()),
+      mtls_cert_header: get("LONK_MTLS_CERT_HEADER"),
     }))
   }
 
@@ -106,8 +112,10 @@ impl AuthConfig {
       "resource": self.base(),
       "authorization_servers": [self.issuer],
       "bearer_methods_supported": ["header"],
-      "dpop_bound_access_tokens_required": true,
+      // Every token must be sender-constrained; DPoP is one of the two ways.
+      "dpop_bound_access_tokens_required": self.mtls_cert_header.is_none(),
       "dpop_signing_alg_values_supported": ["ES256", "EdDSA"],
+      "tls_client_certificate_bound_access_tokens": self.mtls_cert_header.is_some(),
       "lonk_audience": self.audience,
       "lonk_web_client_id": self.web_client_id,
       "lonk_cli_client_id": self.cli_client_id,
@@ -223,6 +231,8 @@ pub struct RequestParts {
   pub authorization: Option<String>,
   /// Every `DPoP` header value on the request.
   pub dpop: Vec<String>,
+  /// DER of the TLS client certificate the proxy verified, if any.
+  pub client_cert: Option<Vec<u8>>,
 }
 
 fn now_secs() -> u64 {
@@ -312,9 +322,31 @@ pub fn verify(parts: &RequestParts, state: &AuthState) -> Result<Principal, Auth
     })?
     .claims;
 
-  // 3. Binding.
+  // 3. Binding. A token may be bound to a DPoP key, a client certificate,
+  // or both; every binding it carries must hold, and it must carry one.
   let cnf = claims.get("cnf");
-  if let Some(jkt) = cnf.and_then(|c| c.get("jkt")).and_then(Value::as_str) {
+  let jkt = cnf.and_then(|c| c.get("jkt")).and_then(Value::as_str);
+  let x5t = cnf.and_then(|c| c.get("x5t#S256")).and_then(Value::as_str);
+  if jkt.is_none() && x5t.is_none() {
+    return Err(bad_token("access token is not sender-constrained"));
+  }
+  if let Some(x5t) = x5t {
+    if cfg.mtls_cert_header.is_none() {
+      return Err(bad_token(
+        "certificate-bound tokens are not enabled on this server",
+      ));
+    }
+    let der = parts
+      .client_cert
+      .as_deref()
+      .ok_or_else(|| bad_token("certificate-bound token sent without a client certificate"))?;
+    if cert::thumbprint(der) != x5t {
+      return Err(bad_token(
+        "client certificate is not the one the token is bound to",
+      ));
+    }
+  }
+  if let Some(jkt) = jkt {
     if !is_dpop {
       return Err(bad_token(
         "DPoP-bound token must use the DPoP authorization scheme",
@@ -342,12 +374,6 @@ pub fn verify(parts: &RequestParts, state: &AuthState) -> Result<Principal, Auth
       &state.replay,
     )
     .map_err(|msg| AuthError::new(InvalidProof, msg))?;
-  } else if cnf.and_then(|c| c.get("x5t#S256")).is_some() {
-    return Err(bad_token(
-      "certificate-bound tokens are not enabled on this server",
-    ));
-  } else {
-    return Err(bad_token("access token is not sender-constrained"));
   }
 
   // 4. Identity and roles.
@@ -410,6 +436,15 @@ impl<'r> FromRequest<'r> for Access {
       path: req.uri().path().as_str().to_string(),
       authorization: req.headers().get_one("Authorization").map(str::to_string),
       dpop: req.headers().get("DPoP").map(str::to_string).collect(),
+      // Only ever read from the header the operator named: anything else a
+      // client sends is just a header.
+      client_cert: state.cfg.mtls_cert_header.as_deref().and_then(|name| {
+        let mut values = req.headers().get(name);
+        match (values.next(), values.next()) {
+          (Some(one), None) => cert::from_header(one),
+          _ => None,
+        }
+      }),
     };
     // A key-set refetch does blocking network I/O; keep it off the async workers.
     match rocket::tokio::task::spawn_blocking(move || verify(&parts, &state)).await {
@@ -447,6 +482,7 @@ mod tests {
       clock_skew_secs: 30,
       web_client_id: "lonk-web".into(),
       cli_client_id: "lonk-cli".into(),
+      mtls_cert_header: None,
     };
     Fixture {
       issuer,
@@ -475,6 +511,7 @@ mod tests {
         path: "/api/links".into(),
         dpop: vec![proof(&self.client, "POST", HTU, &token)],
         authorization: Some(format!("DPoP {token}")),
+        client_cert: None,
       }
     }
 
@@ -624,13 +661,94 @@ mod tests {
     );
   }
 
+  // Stand-ins for certificates: only the bytes matter to the thumbprint.
+  const CERT: &[u8] = &[0x30, 0x82, 0x01, 0x0a, 1, 2, 3, 4];
+  const OTHER_CERT: &[u8] = &[0x30, 0x82, 0x01, 0x0a, 9, 9, 9, 9];
+
+  impl Fixture {
+    fn with_mtls(mut self) -> Self {
+      self.state.cfg.mtls_cert_header = Some("X-Client-Cert".into());
+      self
+    }
+
+    /// A bearer request with a token bound to `CERT`, presenting `cert`.
+    fn cert_request(&self, cert: Option<&[u8]>) -> RequestParts {
+      let mut claims = self.claims();
+      claims["cnf"] = json!({"x5t#S256": cert::thumbprint(CERT)});
+      RequestParts {
+        method: "POST".into(),
+        path: "/api/links".into(),
+        authorization: Some(format!("Bearer {}", access_token(&self.issuer, &claims))),
+        dpop: vec![],
+        client_cert: cert.map(<[u8]>::to_vec),
+      }
+    }
+  }
+
   #[test]
-  fn rejects_certificate_bound_token_until_mtls_exists() {
+  fn certificate_bound_tokens_are_refused_unless_mtls_is_configured() {
     let f = fixture();
-    let mut c = f.claims();
-    c["cnf"] = json!({"x5t#S256": "abc"});
-    let e = f.check(&c).unwrap_err();
-    assert!(e.description.contains("certificate-bound"));
+    let e = verify(&f.cert_request(Some(CERT)), &f.state).unwrap_err();
+    assert!(e.description.contains("not enabled"), "{}", e.description);
+  }
+
+  #[test]
+  fn certificate_bound_token_needs_the_matching_certificate() {
+    let f = fixture().with_mtls();
+    let who = verify(&f.cert_request(Some(CERT)), &f.state).unwrap();
+    assert_eq!(who.client_id, "machine-1");
+
+    let e = verify(&f.cert_request(None), &f.state).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidToken);
+    assert!(e.description.contains("without a client certificate"));
+
+    let e = verify(&f.cert_request(Some(OTHER_CERT)), &f.state).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::InvalidToken);
+    assert!(e.description.contains("not the one the token is bound to"));
+  }
+
+  #[test]
+  fn certificate_bound_token_is_reusable_but_only_with_the_certificate() {
+    // No proof, so nothing single-use: the TLS session is the possession check.
+    let f = fixture().with_mtls();
+    let req = f.cert_request(Some(CERT));
+    assert!(verify(&req, &f.state).is_ok());
+    assert!(verify(&req, &f.state).is_ok());
+  }
+
+  #[test]
+  fn a_token_with_both_bindings_must_satisfy_both() {
+    let f = fixture().with_mtls();
+    let mut claims = f.claims();
+    claims["cnf"]["x5t#S256"] = json!(cert::thumbprint(CERT));
+    // Valid proof, no certificate.
+    assert_eq!(f.kind(&claims), ErrorKind::InvalidToken);
+    // Valid proof and certificate.
+    let mut req = f.request(&claims);
+    req.client_cert = Some(CERT.to_vec());
+    assert!(verify(&req, &f.state).is_ok());
+    // Certificate, no proof.
+    let mut req = f.request(&claims);
+    req.client_cert = Some(CERT.to_vec());
+    req.dpop.clear();
+    assert_eq!(
+      verify(&req, &f.state).unwrap_err().kind,
+      ErrorKind::InvalidProof
+    );
+  }
+
+  #[test]
+  fn dpop_tokens_still_work_when_mtls_is_configured() {
+    let f = fixture().with_mtls();
+    assert!(f.check(&f.claims()).is_ok());
+    // And a certificate on the connection does not excuse a missing proof.
+    let mut req = f.request(&f.claims());
+    req.client_cert = Some(CERT.to_vec());
+    req.dpop.clear();
+    assert_eq!(
+      verify(&req, &f.state).unwrap_err().kind,
+      ErrorKind::InvalidProof
+    );
   }
 
   #[test]
@@ -822,5 +940,22 @@ mod tests {
       JwksSource::Url("http://keycloak:8080/certs".into())
     );
     assert_eq!(cfg.roles_claim, "realm_access.roles");
+    assert_eq!(cfg.mtls_cert_header, None);
+    assert_eq!(
+      cfg.metadata()["tls_client_certificate_bound_access_tokens"],
+      false
+    );
+
+    let cfg = env(&[
+      ("LONK_OIDC_ISSUER", ISS),
+      ("LONK_PUBLIC_URL", "https://s.example.com"),
+      ("LONK_MTLS_CERT_HEADER", "X-Client-Cert"),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(cfg.mtls_cert_header.as_deref(), Some("X-Client-Cert"));
+    let meta = cfg.metadata();
+    assert_eq!(meta["tls_client_certificate_bound_access_tokens"], true);
+    assert_eq!(meta["dpop_bound_access_tokens_required"], false);
   }
 }
