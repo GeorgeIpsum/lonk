@@ -24,14 +24,16 @@ whether there is any.
 - Must be a JSON **object**. Arrays, strings, numbers and `null` at the top
   level are rejected with 400. (An object leaves room to add keys later and
   rules out "metadata": "some string" being mistaken for a label.)
-- At most **4096 bytes** once re-serialised compactly, and at most 16
-  levels deep. Larger or deeper is 400.
+- At most `LONK_METADATA_MAX_BYTES` once re-serialised compactly
+  (default **16384**, settable up to **524288**), and at most 16 levels
+  deep. Larger or deeper is 400. See "Size cap" below.
 - Stored exactly as re-serialised by the server; the response to the create
   call echoes it. Numbers go through `serde_json`, so integers beyond 64
   bits and high-precision decimals are not preserved exactly. Callers that
   need exactness should send those as strings.
 - Opaque: the server never interprets a key or a value.
-- Set at creation only, like expiry. No update route in this version.
+- Immutable: set at creation only, like expiry. There is no update route
+  (decided). To change metadata, delete the link and create another.
 
 ### Looking up
 
@@ -54,8 +56,26 @@ GET /api/links/<id>
   expired link is gone.
 
 `GET /api/links` (the list) does **not** include metadata. A page of 500
-links could otherwise be 2 MB, and the list is the route most likely to end
-up in a log or a terminal scrollback.
+links could otherwise be hundreds of megabytes at the highest cap, and the
+list is the route most likely to end up in a log or a terminal scrollback.
+
+### Size cap
+
+512 KiB (524288 bytes) was asked for. It works: it fits under Rocket's
+1 MiB JSON body limit (send the body compact; a pretty-printed 512 KiB
+document can exceed 1 MiB on the wire), SQLite keeps large values on
+overflow pages that the redirect query never reads, and the list omits
+metadata. The costs are all in volume:
+
+- There is no per-owner quota or rate limit on creating links, so any
+  `lonk-user` can add 512 KiB per request: 2,000 links is 1 GB of database
+  and of every backup.
+- Each create and each lookup holds the whole document in memory.
+
+So the cap is a server setting, `LONK_METADATA_MAX_BYTES`, default 16384
+(ample for identifiers, labels and small structured records), with 524288
+as the highest value the server accepts at start-up. A deployment whose
+users are all trusted machines can raise it to the full 512 KiB.
 
 ### Who is a consumer
 
@@ -69,8 +89,13 @@ service creates links, another resolves them". This design adds one role:
   `add-machine.sh <name> <jwk> --reader`.
 
 A reader must already know the slug; there is no way to enumerate links
-with this role. This is the main thing to confirm before building: if the
-only consumer is the creator, drop the role and the design gets smaller.
+with this role. Decided: the role is in, because some clients should be
+able to read and nothing else.
+
+It is a realm role like `lonk-user` and `lonk-admin`, not an OAuth scope:
+that is how `lonkd-auth` already authorises, and it keeps one mechanism.
+The roles do not nest. A client that both creates and reads other
+clients' links is given both `lonk-user` and `lonk-reader`.
 
 ### Auth off
 
@@ -84,7 +109,7 @@ a slug read it, which is exactly what the goal forbids.
 ### Storage
 
 Schema version 3: `ALTER TABLE links ADD COLUMN metadata TEXT` (`NULL` =
-none). Plain text in SQLite, like URLs and headers.
+none) and `ADD COLUMN ref INTEGER NOT NULL DEFAULT 0`. Plain text in SQLite, like URLs and headers.
 
 ### Clients
 
@@ -93,6 +118,56 @@ none). Plain text in SQLite, like URLs and headers.
   first). `lonk show <link>` prints the lookup response as JSON.
 - `lonk-client`: `metadata` on `CreateLinkRequest`; `getLink(id)`.
 - Web UI: nothing in this version. It neither sets nor shows metadata.
+
+## Telling the destination which link was used
+
+Asked after the first draft: could a default header tell the destination
+server which short link a visitor came through, so its backend can look
+the metadata up?
+
+Not with a header. The 303 goes to the browser; the browser then makes a
+new request to the destination and forwards none of the redirect's
+response headers. The only thing the redirect controls in that second
+request is the URL. So the design offers a query parameter instead:
+
+- Create option `"ref": true`. When the link is followed, the server
+  appends `lonk=<slug>` to the destination's query string:
+  `https://shop.example/a?x=1` becomes `https://shop.example/a?x=1&lonk=Ab3xY7q`.
+  Any fragment stays at the end.
+- The parameter name is a server setting, `LONK_REF_PARAM`, default
+  `lonk`. A create request with `ref` whose URL already has that
+  parameter is 400.
+- Off unless asked for. Appending to every link would break destinations
+  with signed or strictly validated query strings and change existing
+  links. The CLI gets `--ref`, and a profile can make it the default
+  (`ref = true`), in the same way as `expires`.
+- `url` in API responses stays the URL as submitted; a `ref` boolean is
+  added to the create, list and lookup responses.
+- Works with auth on or off. It involves no metadata.
+
+The consumer's flow: receive the request, read `lonk`, call
+`GET /api/links/<slug>` with a `lonk-reader` credential, use `metadata`.
+
+What this does and does not expose:
+
+- The slug is already public (it is the short link). The parameter says
+  nothing about metadata, and is added whether or not the link has any, so
+  the rule that the public side reveals nothing about metadata holds.
+  Reading metadata still needs a credential.
+- **The parameter is a claim, not proof.** Anyone can open the destination
+  with any `lonk=` value, or remove it. The consumer must check that the
+  `url` in the lookup response is the URL it is serving before trusting
+  the metadata, and must cope with the parameter being absent. A signed
+  parameter would prove the visit came through `lonkd`, but adds key
+  management for little gain and is left out.
+- The parameter stays in the visitor's address bar, so it is in browser
+  history, in the destination's access logs and analytics, and in the URL
+  if the visitor shares it on. Someone following a shared copy looks like
+  a visitor through the short link.
+
+If the creator controls the destination and needs only a small key there,
+they can put their own identifier in the destination URL when creating
+the link and need neither `ref` nor metadata.
 
 ## Referer
 
@@ -149,8 +224,10 @@ choice and outside what the server can prevent; the docs should say that
 headers and the URL are public and metadata is not.
 
 **3. Abuse of storage.** The JSON body limit is Rocket's default 1 MiB and
-nothing narrower applies today. The 4096-byte and depth caps bound what a
-link can hold; depth is bounded again by `serde_json`'s recursion limit
+nothing narrower applies today. The size and depth caps bound what one
+link can hold, but not how many links a user makes (see "Size cap"); a
+deployment that raises the cap towards 512 KiB is trusting its
+`lonk-user` clients with its disk. Depth is bounded again by `serde_json`'s recursion limit
 (128) before our check runs, so a deeply nested body cannot overflow the
 stack. With auth off metadata is refused outright, so the open create
 route gains no new storage.
@@ -185,16 +262,27 @@ who has the file but not the server's key, and is left out.
 stores nothing. As with expiry, the CLI must treat a create response that
 lacks the metadata it sent as an error rather than report success.
 
+**9. The `ref` parameter.** Covered in its own section: it exposes only
+the public slug, is independent of metadata, and must be treated by the
+consumer as an unverified claim checked against the lookup's `url`. The
+redirect query reads the `ref` flag but still not the `metadata` column,
+and the byte-identical test compares two links with the same `ref`
+setting.
+
 **Residual risks accepted:** admins and anyone with database access can
 read all metadata; a reader who learns a slug can read that link's
 metadata; consumers must validate what they read.
 
-## Open questions
+## Decisions
 
-1. Is the consumer ever a different client from the creator? (Decides
-   whether `lonk-reader` exists.)
-2. Should metadata be changeable after creation?
-3. Is 4096 bytes the right cap?
+1. Consumers can be separate clients: the read-only `lonk-reader` role is
+   in.
+2. Metadata is immutable.
+3. Size cap is configurable, default 16 KiB, up to 512 KiB.
+
+## Open question
+
+Is the `ref` query parameter wanted, given that a header cannot do it?
 
 ## Testing
 
@@ -203,6 +291,10 @@ metadata; consumers must validate what they read.
   reader refused elsewhere; expired link per role; list omits metadata;
   redirect byte-identical with and without metadata; 404s identical.
 - API with auth off: create with metadata is 400; lookup is 404.
+- Size cap: default, raised by setting, a setting above 524288 refused at
+  start-up.
+- `ref`: parameter appended (with and without an existing query, with a
+  fragment), clash with an existing parameter is 400, off by default.
 - Migration from schema 2.
 - CLI: `--metadata` inline and from a file, bad JSON rejected locally,
   `show`.
