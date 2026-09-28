@@ -52,8 +52,11 @@ Machines that already have TLS client certificates can use those instead
 (`lonk login --client-id <id> --cert … --key …`); `compose.mtls.yml` adds a
 Caddy front that verifies them.
 
-See the [authentication guide](docs/guide/auth.md). The web UI and
-interactive login for people are not built yet.
+People sign in through a browser: the web UI shows **Sign in** and lists
+your own links, and plain `lonk login` gives you a page and a code to
+confirm. `deploy/compose/add-user.sh <name>` creates an account.
+
+See the [authentication guide](docs/guide/auth.md).
 
 ### Custom response headers
 
@@ -113,6 +116,8 @@ npm install && npm run build               # build lonk-client + the web UI (req
 cargo test --workspace                     # unit + integration tests
 cd e2e && npm test                         # Playwright e2e (builds the UI, spawns lonkd)
 cd e2e && BASE_URL=https://s.example.com npm test   # against a deployed instance
+# sign-in tests, against the Compose stack from deploy/compose (see the file's header)
+cd e2e && LONK_E2E_AUTH=1 BASE_URL=http://localhost:8000 npx playwright test auth
 ```
 
 Building `lonkd` requires `web/dist` to exist — `build.rs` fails with the

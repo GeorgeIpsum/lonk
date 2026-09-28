@@ -1,7 +1,7 @@
 # Design: OAuth 2.0 auth with DPoP / mTLS sender-constrained tokens
 
 Date: 2026-12-27
-Status: approved; phases 1 to 3 built (see "As built" at the end)
+Status: approved; all four phases built (see "As built" at the end)
 
 ## Goal
 
@@ -396,3 +396,41 @@ registered as an inline JWKS) and a DPoP proof on the token request:
   checks), `smoke-test.mjs` over HTTPS (28 checks), and the CLI by hand for
   both a DPoP and a certificate login, including a wrong certificate and a
   certificate/key mismatch.
+
+## As built: phase 4 differences from the text above
+
+- **No `oauth4webapi`.** The web UI's sign-in is written directly on
+  `fetch` and WebCrypto (`web/src/auth.ts`, `web/src/dpop.ts`, about 350
+  lines). The `lonk-client` auth hook needs a DPoP proof for every API
+  call, which the library does not expose on its own, so using it would
+  have meant two proof implementations. The flow is a public client with
+  PKCE and no use of the ID token beyond display, so the checks to get
+  right are few: `state`, the `iss` response parameter, the discovery
+  document's `issuer`, and `token_type: DPoP`. `web/` stays
+  dependency-free at runtime.
+- **`dpop_jkt`** is sent on the authorization request, binding the code to
+  the page's key as well as the tokens.
+- **Sign-out** ends the Keycloak session too (`end_session_endpoint` with
+  `id_token_hint`), which needed `post.logout.redirect.uris` on `lonk-web`
+  in the realm import. A realm imported before this change needs that
+  attribute added by hand (client `lonk-web`, valid post logout redirect
+  URIs: `+`).
+- **CLI refresh tokens are offline tokens.** `lonk login` asks for
+  `offline_access`, so the login outlives the browser session it was
+  confirmed in. The refresh token sits in `tokens/<profile>.json` (0600)
+  and is useless without the profile's key. `lonk logout` does not revoke
+  it at the issuer.
+- **`add-user.sh` and `rm-user.sh`** were added; the text above only
+  described doing this in the admin console.
+- **Vite dev server.** Sign-in redirects to the page's own origin, which
+  must be a registered redirect URI; the realm registers
+  `LONK_PUBLIC_URL` only, so sign-in does not work from `npm run dev`
+  without adding the dev origin to `lonk-web`.
+- **Verified** on Keycloak 26.4 (`e2e/tests/auth.spec.ts`): first sign-in
+  with a temporary password, create, list, reload, token renewal, delete
+  and sign-out in the browser; `lonk login` confirmed in the browser, then
+  create, list, delete, token renewal, and refusal after `rm-user.sh`.
+  Both open questions from "To verify during planning" hold: Keycloak
+  accepts DPoP proofs on the device grant for a public client and binds
+  the refresh token. Not run: the browser sign-in through the Caddy
+  overlay.
