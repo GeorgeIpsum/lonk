@@ -98,3 +98,29 @@ test('link status reports alive and dead destinations', async ({ request, baseUR
   const missing = await request.get('/zzzzzzz/status');
   expect(missing.status()).toBe(404);
 });
+
+test('a link can be given an expiry in the form', async ({ page, request }) => {
+  await page.goto('/');
+  await expect(page.locator('#expires')).toHaveValue('');
+  await page.fill('#url', 'https://example.com/e2e/expiring');
+  await page.selectOption('#expires', '3600');
+  const created = page.waitForResponse((res) => res.url().endsWith('/api/links'));
+  await page.click('button[type=submit]');
+  const body = await (await created).json();
+  expect(body.expires_at).toMatch(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+  // About an hour from now, by the server's clock.
+  const left = Date.parse(`${body.expires_at.replace(' ', 'T')}Z`) - Date.now();
+  expect(Math.abs(left - 3_600_000)).toBeLessThan(60_000);
+
+  await expect(page.locator('#expiry')).toContainText('Expires');
+  const href = await page.locator('#short').getAttribute('href');
+  expect((await request.get(href!, { maxRedirects: 0 })).status()).toBe(303);
+
+  // The default leaves links permanent, and says nothing about expiry.
+  await page.selectOption('#expires', '');
+  await page.fill('#url', 'https://example.com/e2e/permanent');
+  const again = page.waitForResponse((res) => res.url().endsWith('/api/links'));
+  await page.click('button[type=submit]');
+  expect((await (await again).json()).expires_at).toBeUndefined();
+  await expect(page.locator('#expiry')).toBeHidden();
+});

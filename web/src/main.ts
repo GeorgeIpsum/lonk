@@ -6,6 +6,8 @@ const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>
 
 const form = $<HTMLFormElement>('#form');
 const urlInput = $<HTMLInputElement>('#url');
+const expires = $<HTMLSelectElement>('#expires');
+const expiry = $('#expiry');
 const submit = $<HTMLButtonElement>('#form button[type=submit]');
 const error = $<HTMLParagraphElement>('#error');
 const result = $('#result');
@@ -52,6 +54,12 @@ function sessionEnded(err: unknown): boolean {
   return ended;
 }
 
+/** The server's UTC `YYYY-MM-DD HH:MM:SS` in the reader's own time zone. */
+function localTime(utc: string): string {
+  const date = new Date(`${utc.replace(' ', 'T')}Z`);
+  return Number.isNaN(date.getTime()) ? `${utc} UTC` : date.toLocaleString();
+}
+
 function renderLinks(list: LinkSummary[]) {
   noLinks.hidden = list.length > 0;
   links.replaceChildren(
@@ -77,7 +85,17 @@ function renderLinks(list: LinkSummary[]) {
           if (!sessionEnded(err)) showError(err);
         }
       });
-      item.append(anchor, target, remove);
+      item.append(anchor, target);
+      if (link.expires_at) {
+        const when = document.createElement('span');
+        when.className = 'expiry';
+        when.textContent = link.expired
+          ? 'Expired'
+          : `Expires ${localTime(link.expires_at)}`;
+        item.classList.toggle('expired', link.expired === true);
+        item.append(when);
+      }
+      item.append(remove);
       return item;
     }),
   );
@@ -115,10 +133,22 @@ form.addEventListener('submit', async (e) => {
   error.hidden = true;
   result.hidden = true;
   try {
-    const link = await client.createLink({ url: urlInput.value, headers: collectHeaders() });
+    const expiresIn = Number(expires.value);
+    const link = await client.createLink({
+      url: urlInput.value,
+      headers: collectHeaders(),
+      ...(expiresIn > 0 ? { expires_in: expiresIn } : {}),
+    });
     short.href = link.short_url;
     short.textContent = location.origin + link.short_url;
     qr.src = link.qr_url;
+    expiry.hidden = !link.expires_at;
+    if (link.expires_at) expiry.textContent = `Expires ${localTime(link.expires_at)}`;
+    // An older server ignores the request and makes a permanent link.
+    if (expiresIn > 0 && !link.expires_at) {
+      expiry.hidden = false;
+      expiry.textContent = 'This server does not support expiry: the link will not expire.';
+    }
     result.hidden = false;
     void refreshLinks();
   } catch (err) {
