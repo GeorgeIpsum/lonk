@@ -1,8 +1,8 @@
 #!/bin/sh
 # Register a machine client in the compose stack's Keycloak.
 #
-#   ./add-machine.sh <name> <public-jwk-file> [--admin]
-#   ./add-machine.sh <name> --mtls [--admin]
+#   ./add-machine.sh <name> <public-jwk-file> [--admin | --reader [--user]]
+#   ./add-machine.sh <name> --mtls [--admin | --reader [--user]]
 #
 # First form: <public-jwk-file> holds the machine's PUBLIC key as a JWK (or a
 # JWKS), e.g. from `lonk keygen`. The machine authenticates by signing with
@@ -13,23 +13,30 @@
 # e.g. from ./issue-client-cert.sh, and gets tokens bound to that certificate.
 #
 # --admin grants lonk-admin (manage every link) instead of lonk-user.
+# --reader grants lonk-reader instead: the machine can look up any live link
+# by slug, metadata included, and do nothing else. Add --user for a machine
+# that also creates links of its own.
 set -eu
 cd "$(dirname "$0")"
 
 usage() {
-  sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' >&2
+  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
   exit 64
 }
 
 [ $# -ge 2 ] || usage
 name=$1
 shift
-role=lonk-user
+admin=no
+reader=no
+user=no
 mtls=no
 jwk_file=
 for arg in "$@"; do
   case "$arg" in
-    --admin) role=lonk-admin ;;
+    --admin) admin=yes ;;
+    --reader) reader=yes ;;
+    --user) user=yes ;;
     --mtls) mtls=yes ;;
     -*) usage ;;
     *)
@@ -38,6 +45,14 @@ for arg in "$@"; do
       ;;
   esac
 done
+
+case "$admin$reader$user" in
+  yesno*) roles=lonk-admin ;;
+  noyesno) roles=lonk-reader ;;
+  noyesyes) roles="lonk-user lonk-reader" ;;
+  nono*) roles=lonk-user ;;
+  *) usage ;;
+esac
 
 case "$name" in
   "" | *[!A-Za-z0-9._-]*)
@@ -134,6 +149,13 @@ kc create clients -r lonk -f - >/dev/null <<JSON
 }
 JSON
 
-kc add-roles -r lonk --uusername "service-account-$name" --rolename "$role" >/dev/null
+for role in $roles; do
+  # A realm imported before the reader role existed does not have it yet.
+  if [ "$role" = lonk-reader ] && ! kc get roles/lonk-reader -r lonk >/dev/null 2>&1; then
+    kc create roles -r lonk -s name=lonk-reader \
+      -s 'description=May look up any live link by slug, metadata included, and nothing else.' >/dev/null
+  fi
+  kc add-roles -r lonk --uusername "service-account-$name" --rolename "$role" >/dev/null
+done
 
-echo "registered machine client '$name' with role $role, authenticating with $how"
+echo "registered machine client '$name' with role(s) $roles, authenticating with $how"

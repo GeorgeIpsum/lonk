@@ -53,6 +53,8 @@ services:
       # network Keycloak is reached by service name.
       LONK_OIDC_JWKS_URL: http://keycloak:8080/realms/lonk/protocol/openid-connect/certs
       LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-http://localhost:8000}
+      LONK_METADATA_MAX_BYTES: ${LONK_METADATA_MAX_BYTES:-16384}
+      LONK_REF_PARAM: ${LONK_REF_PARAM:-lonk}
     ports:
       - "${LONKD_BIND:-127.0.0.1:8000}:8000"
     volumes:

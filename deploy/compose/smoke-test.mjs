@@ -190,6 +190,49 @@ try {
   check('an admin machine can list every link',
     res.status === 200 && everything.some((l) => l.id === link.id), `status ${res.status}`);
 
+  // --- metadata, the reader role and ref ------------------------------------
+  res = await api(key, token, 'POST', '/api/links', {
+    url: 'https://example.com/meta?x=1', metadata: { order: 7 }, ref: true,
+  });
+  const tagged = await res.json();
+  check('a link can carry metadata and a ref parameter',
+    res.status === 201 && tagged.metadata?.order === 7 && tagged.ref === 'lonk', JSON.stringify(tagged));
+  res = await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
+  check('the redirect carries the slug and nothing of the metadata',
+    res.headers.get('location') === `https://example.com/meta?x=1&lonk=${tagged.id}`
+      && !JSON.stringify([...res.headers]).includes('order') && (await res.text()) === '',
+    res.headers.get('location'));
+  res = await fetch(`${LONK}/api/links/${tagged.id}`);
+  check('metadata cannot be looked up without credentials', res.status === 401, `status ${res.status}`);
+  res = await api(key, token, 'GET', '/api/links');
+  check('the list leaves metadata out', !(await res.text()).includes('order'));
+
+  const readerKey = await newKey('reader-key');
+  const readerFile = join(tmp, 'reader.jwk.json');
+  writeFileSync(readerFile, JSON.stringify({ ...readerKey.jwk, kid: readerKey.kid, use: 'sig', alg: 'ES256' }));
+  const reader = `${machine}-reader`;
+  script('add-machine.sh', reader, readerFile, '--reader');
+  registered.push(reader);
+  const readerTok = (await getToken(reader, readerKey)).body.access_token;
+  const readerClaims = JSON.parse(Buffer.from(readerTok.split('.')[1], 'base64url'));
+  check('a reader machine holds only the lonk-reader role',
+    readerClaims.roles?.includes('lonk-reader') && !readerClaims.roles.includes('lonk-user'),
+    JSON.stringify(readerClaims.roles));
+  res = await api(readerKey, readerTok, 'GET', `/api/links/${tagged.id}`);
+  const looked = await res.json();
+  check('a reader can look up another machine\'s link and its metadata',
+    res.status === 200 && looked.metadata?.order === 7 && looked.url === 'https://example.com/meta?x=1'
+      && res.headers.get('cache-control') === 'no-store',
+    JSON.stringify(looked));
+  res = await api(readerKey, readerTok, 'POST', '/api/links', { url: 'https://example.com/reader' });
+  check('a reader cannot create links', res.status === 403, `status ${res.status}`);
+  res = await api(readerKey, readerTok, 'GET', '/api/links');
+  check('a reader cannot list links', res.status === 403, `status ${res.status}`);
+  res = await api(readerKey, readerTok, 'DELETE', `/api/links/${tagged.id}`);
+  check('a reader cannot delete links', res.status === 403, `status ${res.status}`);
+  res = await api(key, token, 'DELETE', `/api/links/${tagged.id}`);
+  check('the owner tidies the link away', res.status === 204, `status ${res.status}`);
+
   // --- delete --------------------------------------------------------------
   res = await api(key, token, 'DELETE', `/api/links/${link.id}`);
   check('the owner can delete the link', res.status === 204, `status ${res.status}`);
