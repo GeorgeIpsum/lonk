@@ -1,7 +1,8 @@
 # Link metadata
 
-Status: proposed, not built. Branch `feat/link-metadata` (stacked on
-`feat/link-expiry`) holds this document only.
+Status: approved and built on branch `feat/link-metadata` (stacked on
+`feat/link-expiry`). See "As built" at the end for where the code differs
+from the text below.
 
 ## Goal
 
@@ -280,9 +281,42 @@ metadata; consumers must validate what they read.
 2. Metadata is immutable.
 3. Size cap is configurable, default 16 KiB, up to 512 KiB.
 
-## Open question
+4. The `ref` query parameter is in, configurable per link and per CLI
+   profile.
 
-Is the `ref` query parameter wanted, given that a header cannot do it?
+## As built
+
+- **`ref` takes a name as well as a boolean.** `"ref": true` uses the
+  server's `LONK_REF_PARAM`; `"ref": "via"` names the parameter for that
+  link (1-32 of `A-Z a-z 0-9 _ -`). The name is resolved at creation and
+  stored in a `ref_param TEXT` column (`NULL` = off), not as the boolean
+  flag described above, so changing the server default never alters an
+  existing link. Responses return the name as `ref`.
+- **CLI:** `--ref[=NAME]` and `--no-ref` when shortening; the same two
+  flags on `lonk setup` set or clear the profile default (`ref = true` or
+  `ref = "via"` in `config.toml`). The profile default, like the default
+  expiry, survives pointing the profile at another server.
+- **`"metadata": null` is treated as absent** rather than rejected; every
+  other non-object is 400.
+- **The reader role is enforced by type.** `lonkd-auth` now identifies a
+  caller holding any of the three roles, and the `Access` request guard
+  that every existing route uses refuses a caller without `lonk-user` or
+  `lonk-admin`. Only the new `ReadAccess` guard, used by the lookup route
+  alone, admits a reader. A route added later is closed to readers unless
+  it asks for `ReadAccess` by name.
+- **Ownership needs a managing role.** The owner rule on lookup applies
+  only to a caller who also holds `lonk-user` or `lonk-admin`.
+- `LONK_METADATA_MAX_BYTES` accepts 2 to 524288; anything else stops
+  `lonkd` at start-up. The CLI checks metadata against the 524288 ceiling
+  locally, since it cannot know the server's setting, and the server
+  applies its own.
+- `add-machine.sh` takes `--reader` (and `--user` with it for both
+  roles), and creates the realm role if the realm predates it.
+- Not built: anything in the web UI, as designed.
+
+Checked: `cargo test --workspace`; the Compose smoke test against
+Keycloak 26.4 with a real `lonk-reader` machine (38 checks); the existing
+Playwright suite.
 
 ## Testing
 

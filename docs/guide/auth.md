@@ -132,7 +132,15 @@ client, identified by a key pair it generates itself.
    ```bash
    ./add-machine.sh build-server machine.pub.jwk          # role: lonk-user
    ./add-machine.sh ops-console ops.pub.jwk --admin       # role: lonk-admin
+   ./add-machine.sh shop-backend shop.pub.jwk --reader    # role: lonk-reader
    ```
+
+   `--reader` is for a service that only consumes links: it can look up
+   any live link by slug, [metadata](server.md#metadata) included, and
+   cannot create, list, probe or delete. Add `--user` as well for a
+   machine that also creates links of its own. A stack set up before
+   this role existed gets it added to its realm the first time
+   `--reader` is used.
 
    The script refuses a file that contains a private key.
 
@@ -282,9 +290,15 @@ for that request.
 `lonkd` reads role names from the token's `roles` claim:
 
 - **`lonk-user`** may create links, and list, probe and delete *their own*.
-- **`lonk-admin`** may also list, probe and delete anyone's.
+- **`lonk-admin`** may also list, probe and delete anyone's, and read
+  anyone's metadata.
+- **`lonk-reader`** may look up any link that has not expired by its slug
+  (`GET /api/links/ID`), metadata included, and nothing else: every other
+  route answers `403`. It cannot list, so it has to be told the slug. The
+  roles do not include one another; a client that needs to create links
+  and read other clients' holds both `lonk-user` and `lonk-reader`.
 
-A token with neither role is refused with `403`, so sharing the Keycloak
+A token with none of these roles is refused with `403`, so sharing the Keycloak
 realm with other applications does not hand their users link creation.
 
 The owner of a link is the token's `sub`: a person's Keycloak user id, or
@@ -297,12 +311,14 @@ GET    /api/links                    the caller's links, newest first
 GET    /api/links?limit=50&before=ID next page: links older than ID (limit 1–500, default 100)
 GET    /api/links?owner=SUB          admin: one owner's links
 GET    /api/links?all=true           admin: every link, unowned ones included
+GET    /api/links/ID                 one link with its metadata; owner, admin or reader
 DELETE /api/links/ID                 204; owner or admin
 ```
 
 Each row is `{id, url, created_at, headers, owner_sub, owner_client}`.
-Asking about someone else's link (`/status` or `DELETE`) returns the same
-`404` as a link that does not exist.
+Asking about someone else's link (`/status`, `GET /api/links/ID` without
+the reader role, or `DELETE`) returns the same `404` as a link that does
+not exist.
 
 **Links from before auth was on** have no owner. They keep redirecting.
 They do not show up in anyone's own list, and only an admin can probe or
@@ -357,7 +373,7 @@ provider whose access tokens are JWTs that:
 - contain your `LONK_OIDC_AUDIENCE` in `aud`;
 - are DPoP-bound (carry `cnf.jkt`) or certificate-bound (carry
   `cnf["x5t#S256"]`);
-- list `lonk-user` or `lonk-admin` in the roles claim.
+- list `lonk-user`, `lonk-admin` or `lonk-reader` in the roles claim.
 
 In Keycloak that is two protocol mappers per client (an audience mapper and
 a realm-role mapper, both visible in `lonk-realm.json`), "Require DPoP
