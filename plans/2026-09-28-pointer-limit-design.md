@@ -1,121 +1,176 @@
-# A maximum number of pointers per link
+# Limits on the number of pointers per link
 
 Status: design only, not built. Extends
 `2026-09-28-link-pointers-design.md`.
 
 ## Goal
 
-The creator of a link can bound how many pointers it may have. Today a
-pointable link can be pointed at any number of times; `pointable` is a
-yes or no.
+The creator of a link can bound its pointers in two independent ways:
+
+- **Live limit:** how many pointers may be live at once.
+- **Total limit:** how many pointers may ever be made, live or not.
+
+Today a pointable link can be pointed at any number of times;
+`pointable` is a yes or no.
+
+## Decisions (asked and answered)
+
+1. Both limits exist, and a link can carry either, both or neither.
 
 ## Design
 
-- **The setting.** `POST /api/links` takes an optional `max_pointers`.
-  - A whole number from 1 to 10000: at most that many pointers.
-  - `null`: no limit, stated explicitly.
-  - Absent: the server's `LONK_MAX_POINTERS_DEFAULT` applies (unset by
-    default, meaning no limit).
-  - Like `pointable`, the value is resolved when the link is created,
-    stored, and never changed. A later change to the server default does
-    not touch existing links.
-  - `max_pointers` on a link that is not pointable is a `400`, and so is
-    `0`: "no pointers" is already spelled `"pointable": false`, and two
-    spellings of it would drift apart.
-- **What is counted.** Pointers that exist and have not expired, across
-  the whole family: every row whose `points_to` is the original's slug.
-  A pointer made from a pointer counts against the same limit, because
-  it records the original, not the pointer it was made from. The
-  original itself is not counted.
-- **Inheritance.** A pointer copies `max_pointers` with the rest of the
-  row. The limit therefore survives the original's deletion, and it does
-  not matter which member of the family an admin points at.
-- **Enforcement.** In the same `INSERT ... SELECT` that makes the
-  pointer, with the count as a condition:
+- **The settings.** `POST /api/links` takes two optional fields,
+  `max_live_pointers` and `max_total_pointers`. Each is:
+  - a whole number from 1 to 10000; or
+  - `null`: no limit, stated explicitly; or
+  - absent: the server's default applies
+    (`LONK_MAX_LIVE_POINTERS_DEFAULT`, `LONK_MAX_TOTAL_POINTERS_DEFAULT`;
+    both unset by default, meaning no limit).
+
+  Like `pointable`, each value is resolved when the link is created,
+  stored, and never changed. A later change to a server default does not
+  touch existing links.
+  - Either field on a link that is not pointable is a `400`, and so is
+    `0`: "no pointers" is already spelled `"pointable": false`.
+  - A live limit above the total limit is accepted. It is redundant, not
+    wrong, and refusing it would make a per-link value clash with a
+    server default the caller never saw. The tighter limit wins.
+- **The family.** Both limits apply to the whole family: the original
+  and every pointer whose `points_to` is the original's slug. A pointer
+  made from a pointer records the original, so it counts against the
+  same limits. A pointer copies both limits with the rest of the row, so
+  they survive the original's deletion and it does not matter which
+  member an admin points at.
+- **Live count.** Counted from the rows when a pointer is made: rows in
+  the family that exist and have not expired. The original is not
+  counted. A slot comes back when a pointer expires or is deleted.
+- **Total count.** Rows cannot be counted, because deleted pointers are
+  gone. A new table holds one counter per family:
 
   ```sql
-  INSERT INTO links (...)
-  SELECT ... FROM links t
-  WHERE t.id = :target AND t.pointable
-    AND (t.max_pointers IS NULL OR
-         (SELECT COUNT(*) FROM links p
-          WHERE p.points_to = COALESCE(t.points_to, t.id)
-            AND (p.expires_at IS NULL OR p.expires_at > :now))
-         < t.max_pointers)
+  CREATE TABLE pointer_families (
+    root TEXT PRIMARY KEY,   -- the original's slug
+    made INTEGER NOT NULL    -- pointers ever made
+  );
   ```
 
-  SQLite has one writer at a time, so two admins racing for the last
-  slot cannot both get it. No counter is stored, so nothing can fall out
-  of step with the rows.
-- **Refusal.** `409` with `"this link has reached its pointer limit"`.
-  The order of checks stays as it is: `403` for a non-admin before the
-  link is looked at, then `404`, then `409` not pointable, then `409`
-  limit reached. Only admins ever see the limit refusal.
-- **Schema (version 5).** `ALTER TABLE links ADD COLUMN max_pointers
-  INTEGER` (NULL = no limit, which is what every existing row gets) and
-  `CREATE INDEX links_points_to ON links(points_to)` so the count does
-  not scan the table.
-- **Responses.** `max_pointers` appears on create, list and lookup when
-  it is set. `GET /api/links/<id>` adds `pointers` (the current count)
-  for an admin on a pointable link, so a client can show "2 of 3"
-  without listing everything.
+  The counter is kept for every family, limited or not, so the number is
+  always there to report. It only goes up: expiry and deletion do not
+  give a slot back, and there is no route to reset it.
+- **Enforcement.** One transaction per pointer:
+  1. Read the target row (pointable, both limits, root slug).
+  2. Refuse if `made >= max_total_pointers`.
+  3. Refuse if the live count `>= max_live_pointers`.
+  4. Insert the pointer and add one to `made` (creating the family row
+     at 1 if it is the first).
+
+  SQLite has one writer at a time and the transaction is opened for
+  writing (`BEGIN IMMEDIATE`), so two admins racing for the last slot
+  cannot both get it. A refused request does not use up a total slot.
+- **Refusals.** Both are `409`, told apart by the message:
+  `"this link has reached its limit of live pointers"` and
+  `"this link has reached its limit of pointers"`. The total limit is
+  checked first, since it is the one that cannot be waited out. The
+  order of the earlier checks stays: `403` for a non-admin before the
+  link is looked at, then `404`, then `409` not pointable. Only admins
+  ever see a limit refusal.
+- **Schema (version 5).**
+  - `ALTER TABLE links ADD COLUMN max_live_pointers INTEGER` and
+    `max_total_pointers INTEGER` (NULL = no limit, which is what every
+    existing row gets).
+  - `CREATE INDEX links_points_to ON links(points_to, expires_at)`, so
+    the live count reads the index alone.
+  - `pointer_families`, filled from the pointers that exist at migration
+    time. Pointers deleted before the migration are not counted; there
+    is no record of them.
+- **Slug reuse.** A new link must not be given a slug that has a family
+  row, or it would inherit a dead family's counter and its pointers'
+  `points_to`. The slug generator already retries on a collision; a
+  family row counts as one. The family row is removed when the last
+  member of the family (original and pointers) is deleted, which is the
+  point at which nothing is left to point at.
+- **Responses.** `max_live_pointers` and `max_total_pointers` appear on
+  create, list and lookup when set. `GET /api/links/<id>` adds
+  `"pointers": {"live": 2, "total": 5}` for an admin on a pointable
+  link.
 - **Clients.**
-  - CLI: `--max-pointers N` when shortening (implies `--pointable`),
-    `lonk setup --max-pointers N|none|server` for the profile default.
-    `lonk point` prints the server's refusal as it does the others.
-  - `lonk-client`: `max_pointers?: number | null` on create;
-    `pointers?: number` on `LinkDetail`.
-  - Web UI: the admin's Details view shows "Pointers: 2 of 3" and
-    disables **Create pointer** at the limit.
-  - Compose: `LONK_MAX_POINTERS_DEFAULT` passed through `compose.yml`
-    and `.env.example`.
+  - CLI: `--max-live-pointers N` and `--max-total-pointers N` when
+    shortening (each implies `--pointable`); `lonk setup
+    --max-live-pointers N|none|server` and the same for total, for the
+    profile defaults. `lonk point` prints the server's refusal.
+  - `lonk-client`: both fields as `number | null` on create;
+    `pointers?: {live: number, total: number}` on `LinkDetail`.
+  - Web UI: the admin's Details view shows "Pointers: 2 live of 3, 5
+    made of 10" and disables **Create pointer** at either limit, saying
+    which.
+  - Compose: both server defaults passed through `compose.yml` and
+    `.env.example`.
+
+## Cost of many pointers
+
+There are no chains. A pointer is a full copy of the row, and a pointer
+made from a pointer records the original's slug, not the pointer's. Ten
+thousand pointers "each pointing to the previous" are ten thousand
+ordinary rows that all name the same original.
+
+- **Following a link:** one primary-key lookup, the same for the first
+  pointer and the ten-thousandth. The redirect never reads `points_to`.
+- **Making a pointer:** the live count walks the family's index entries,
+  at most 10000 of them, without touching the rows. That is well under a
+  millisecond, and it happens only on an admin's request. The total
+  check is one row.
+- **Listing:** paged already; family size does not change a page's cost.
+- **Storage:** this is the real cost. Every pointer carries its own copy
+  of the metadata and headers. At the default 16 KiB metadata cap, a
+  full family of 10000 is up to about 160 MB; at the 512 KiB ceiling it
+  is up to about 5 GB. Expired pointers keep their rows until deleted.
+
+So 10000 is safe for speed, and the bound that matters is disk. Sharing
+one copy of the metadata across a family would remove that cost but
+would undo "the pointer survives the original's deletion" unless the
+shared copy is reference-counted; not proposed here.
 
 ## Decisions to confirm
 
-1. **Live pointers or pointers ever made.** The design counts pointers
-   that exist and have not expired, so a slot comes back when a pointer
-   expires or an admin deletes it. With a limit of 1, a link can be
-   refreshed again each time its one pointer lapses, without end.
-   The alternative is a lifetime count: a limit of 3 means three
-   refreshes and then the destination is gone for good. That gives the
-   creator a stronger promise (it bounds how long an expiry can be
-   outlived) but needs a stored counter that is copied through the
-   family and incremented on every member, and it cannot be undone if an
-   admin makes a pointer by mistake.
-   Recommendation: live count, as designed. Choose lifetime if the limit
-   is meant as a guarantee to the creator and not as a cap on clutter.
-2. **A hard ceiling set by the server.** Not included. With one, an
-   operator could refuse `null` or large values. Without one, the
-   operator sets only the default.
-3. **The range.** 1 to 10000 is arbitrary; the upper bound exists to
-   keep the value a sane integer.
+1. **A hard ceiling set by the server.** Not included. With one, an
+   operator could refuse `null` or large values, which is the only way
+   to bound the storage above. Without one, the operator sets only the
+   defaults.
+2. **The range.** 1 to 10000 for both limits.
 
 ## Security notes
 
-- The limit is the creator's, and like `pointable` no route can change
-  it afterwards, for anyone.
-- Under the live count an admin can free a slot by deleting a pointer.
-  The limit bounds how many short URLs reach the destination at once,
-  not how long the destination can be kept alive. Decision 1 is where
-  that changes.
+- The limits are the creator's, and like `pointable` no route can change
+  them afterwards, for anyone.
+- The live limit bounds how many short URLs reach the destination at
+  once. An admin can free a slot by deleting a pointer, so on its own it
+  does not bound how long a destination can be kept alive.
+- The total limit does: after N pointers the destination cannot be
+  brought back again by anyone. A creator who wants an expiry to be
+  outlived at most N times sets it.
+- The total counter cannot be lowered through the API. An admin who
+  makes a pointer by mistake has spent a slot.
 - `pointers` is returned to admins only. Owners and readers learn the
-  limit but not how much of it is used; the count would otherwise tell
-  an owner about links that are not theirs.
+  limits but not how much is used; the counts would otherwise tell an
+  owner about links that are not theirs.
 - A limit does not change what a pointer discloses: the notes in the
   pointers design about metadata and copied headers still apply to each
   one.
 
 ## Testing
 
-- Database: the limit holds at N and N+1; an expired pointer and a
-  deleted pointer each free a slot; a pointer of a pointer counts
-  against the original's limit; the limit holds after the original is
-  deleted; NULL means no limit.
+- Database: each limit holds at N and N+1; an expired pointer and a
+  deleted pointer each free a live slot and neither frees a total slot;
+  a pointer of a pointer counts against the original's limits; both
+  limits hold after the original is deleted; NULL means no limit; a
+  refused request leaves `made` unchanged; the migration fills
+  `pointer_families` from existing pointers; a slug with a family row is
+  not reissued, and the family row goes with the last member.
 - API: `400` for `0`, a negative, a fraction, above the range, and for
-  `max_pointers` without `pointable`; server default applied and
-  overridden by `null`; `409` with the limit message; `pointers` shown
-  to admins only.
-- CLI: `--max-pointers`, the profile default, refusal message from
+  either field without `pointable`; server defaults applied and
+  overridden by `null`; the two `409` messages, total first; live above
+  total accepted; `pointers` shown to admins only.
+- CLI: both flags, both profile defaults, refusal messages from
   `lonk point`, and the error against a server too old to return the
-  field.
-- Smoke test and browser role test: one limit case each.
+  fields.
+- Smoke test and browser role test: one case per limit.
