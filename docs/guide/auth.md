@@ -21,11 +21,10 @@ so that there is no shared secret to leak and rotate.
 - Every link records who created it. Callers manage only their own links;
   admins manage all of them.
 
-> **Status.** The server side is complete. The bundled `lonk` CLI and web UI
-> cannot log in yet, so with auth on they can follow links but not create
-> them. Until they catch up, API clients authenticate as described under
-> [Calling the API](#calling-the-api). Certificate-bound tokens (mTLS) are
-> not accepted yet either.
+> **Status.** The server and the `lonk` CLI are complete for machine
+> clients. The bundled web UI cannot log in yet, so with auth on it can
+> follow links but not create them, and the CLI has no interactive login
+> for people. Certificate-bound tokens (mTLS) are not accepted yet either.
 
 ## What changes when auth is on
 
@@ -77,21 +76,16 @@ refused, and cleans up after itself.
 Each machine (a CI job, a service, a script host) gets its own Keycloak
 client, identified by a key pair it generates itself.
 
-1. **Generate a key pair on the machine.** Any tool that produces a P-256
-   key and its public JWK works. With Node:
+1. **Generate a key pair on the machine.** With the `lonk` CLI:
 
    ```bash
-   node -e '
-   const { generateKeyPairSync } = require("crypto");
-   const fs = require("fs");
-   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-   fs.writeFileSync("machine.key.pem", privateKey.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
-   fs.writeFileSync("machine.pub.jwk", JSON.stringify({ ...publicKey.export({ format: "jwk" }), kid: "machine-1", use: "sig", alg: "ES256" }));
-   '
+   lonk setup https://s.example.com
+   lonk keygen > machine.pub.jwk
    ```
 
-   `machine.key.pem` stays on the machine. Only `machine.pub.jwk` is handed
-   over.
+   The private key stays in the CLI's config directory. Only
+   `machine.pub.jwk` is handed over. (Without the CLI, any tool that
+   produces a P-256 key and its public JWK with a `kid` will do.)
 
 2. **Register the public key**, from `deploy/compose/` on the host running
    the stack:
@@ -102,6 +96,15 @@ client, identified by a key pair it generates itself.
    ```
 
    The script refuses a file that contains a private key.
+
+3. **Log in on the machine**, with the name it was registered under:
+
+   ```bash
+   lonk login --client-id build-server
+   lonk https://example.com/some/long/url
+   ```
+
+   See [The `lonk` CLI](cli.md#logging-in) for `list`, `rm` and `logout`.
 
 To cut a machine off:
 
@@ -120,8 +123,9 @@ console instead; the settings to copy are in `add-machine.sh`.
 
 ## Calling the API
 
-A client does two things: get a token from Keycloak, then present it to
-`lonkd` with a proof. `deploy/compose/smoke-test.mjs` contains a complete
+The `lonk` CLI does all of this for you. For your own client, there are
+two things to do: get a token from Keycloak, then present it to `lonkd`
+with a proof. `deploy/compose/smoke-test.mjs` contains a complete
 working client in dependency-free JavaScript (`getToken` and `api`).
 
 **1. Find the issuer.** `GET /.well-known/oauth-protected-resource` on

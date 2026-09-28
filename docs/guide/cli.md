@@ -161,13 +161,83 @@ dead (<transport error>)
 Unknown slugs print `no such link: [slug]` (the server's `404` translated
 to a CLI message).
 
+## Logging in
+
+A server with [authentication](auth.md) on refuses to create links for
+anonymous callers:
+
+```
+https://example.com/a: this server requires login: run `lonk keygen`, then `lonk login --client-id <id>`
+```
+
+The CLI logs in as a *machine client*: an identity registered with the
+server's token issuer, proven by a private key that never leaves this
+machine. There is no password or API key to store.
+
+```bash
+lonk keygen > machine.pub.jwk          # once per profile
+# hand machine.pub.jwk to whoever runs the issuer; they register it under a client id
+lonk login --client-id build-server
+lonk https://example.com/a             # now works
+```
+
+- **`lonk keygen`** creates the profile's private key at
+  `<config dir>/keys/<profile>.pem` (readable by you only) and prints the
+  public half as a JWK on stdout. Run again, it prints the same public key
+  rather than replacing it; `--force` makes a new one, which must then be
+  registered again.
+- **`lonk login --client-id <id>`** asks the server which issuer it trusts,
+  fetches a first token to prove the registration works, and records the
+  client id and issuer in the profile. If the issuer refuses, nothing is
+  recorded and the reason is printed.
+- **`lonk logout`** forgets the login. The key is kept.
+
+After that every command authenticates on its own. Access tokens last a
+few minutes; they are cached in `<config dir>/tokens/` and renewed when
+they run out. Each profile has its own key and login, so `--profile` works
+as before. Pointing a profile at a different server with `lonk setup` ends
+its login.
+
+On the [bundled Compose stack](auth.md#registering-a-machine), registering
+the key is `./add-machine.sh build-server machine.pub.jwk`.
+
+Interactive login for people (`lonk login` with no `--client-id`) is not
+available yet.
+
+## `list` and `rm`
+
+Only on servers with authentication on, where links have owners.
+
+```bash
+lonk list
+lonk rm Ab3dEf9 https://s.example.com/Zz9yXw8
+```
+
+`list` prints the links you created, newest first, one per line and
+tab-separated: short URL, destination, creation time (UTC).
+
+```
+https://s.example.com/Zz9yXw8	https://example.com/second	2026-01-02 03:04:05
+https://s.example.com/Ab3dEf9	https://example.com/first	2026-01-02 03:04:01
+```
+
+- `--limit N` stops after `N` links (default 100).
+- `--all` lists every link on the server and `--owner <sub>` one owner's
+  links; both need the admin role and add a fourth column with the owning
+  client's name (`-` for links created before authentication was on).
+
+`rm` deletes links by slug or short URL and prints `deleted <slug>` for
+each. A link that does not exist, or that belongs to someone else, is
+reported as `no such link: <slug>` and stops the run. Admins can delete
+anyone's links.
+
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | Success: a URL was valid, a link was created, or `status` found the destination alive. |
-| `1`  | Usage or validation error: bad arguments, an invalid URL or header, `--valid` found an invalid URL, unknown profile, or `status` found the destination dead/unknown (including an unknown slug). |
-| `2`  | Network or server error: the request couldn't reach the server, or the server returned an unexpected error. |
+| `1`  | Usage or validation error: bad arguments, an invalid URL or header, `--valid` found an invalid URL, unknown profile, `status` found the destination dead/unknown (including an unknown slug), `rm` named a link that isn't yours to delete, `list` asked for more than your role allows, or `login` had no key or no server that wants one. |
+| `2`  | Network or server error: the request couldn't reach the server, the server returned an unexpected error, the server requires a login you don't have, or the issuer refused to issue a token. |
 
 `clap` argument-parsing failures (missing required value, unknown flag)
 also exit `1`, except `--help`/`--version`, which print and exit `0`.

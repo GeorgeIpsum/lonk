@@ -38,8 +38,18 @@ cd deploy/compose && cp .env.example .env   # set KC_BOOTSTRAP_ADMIN_PASSWORD
 docker compose up -d --build                # lonkd + Keycloak, auth on
 ```
 
-See the [authentication guide](docs/guide/auth.md). The `lonk` CLI and the
-web UI cannot log in yet; that is the next piece of work.
+The CLI logs in as a machine client with a key it generates itself:
+
+```bash
+lonk keygen > machine.pub.jwk                               # on the machine
+deploy/compose/add-machine.sh build-server machine.pub.jwk  # on the server host
+lonk login --client-id build-server                         # on the machine
+lonk list                                                   # links you created
+lonk rm Ab3dEf9
+```
+
+See the [authentication guide](docs/guide/auth.md). The web UI and
+interactive login for people are not built yet.
 
 ### Custom response headers
 
