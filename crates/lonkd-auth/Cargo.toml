@@ -1,0 +1,17 @@
+[package]
+name = "lonkd-auth"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+# Exposes `lonkd_auth::testing` (key, token and proof minting) to other crates' tests.
+test-util = []
+
+[dependencies]
+rocket = "0.5.1"
+jsonwebtoken = "9"
+ring = "0.17"
+base64 = "0.22"
+serde_json = "1"
+ureq = { version = "2", features = ["json"] }
+url = "2"
