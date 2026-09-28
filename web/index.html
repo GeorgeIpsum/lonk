@@ -7,7 +7,7 @@
 </head>
 <body>
   <h1>lonk</h1>
-  <p>Paste a long URL, get a short one — with a QR code.</p>
+  <p id="intro">Paste a long URL, get a short one — with a QR code.</p>
   <p id="account" hidden>
     <span id="who"></span>
     <button id="sign-in" type="button" hidden>Sign in</button>
@@ -37,8 +37,17 @@
     <div id="headers"></div>
     <button id="add-header" type="button">Add header</button>
   </details>
+  <section id="lookup" hidden>
+    <h2>Look up a link</h2>
+    <form id="lookup-form">
+      <input id="lookup-id" placeholder="Slug or short link" aria-label="Slug or short link" required>
+      <button type="submit">Look up</button>
+    </form>
+    <div id="lookup-result" hidden></div>
+  </section>
   <section id="mine" hidden>
-    <h2>Your links</h2>
+    <h2 id="mine-title">Your links</h2>
+    <label id="scope" hidden><input type="checkbox" id="all-links"> Show everyone's links</label>
     <p id="no-links" class="hint">You have not created any links yet.</p>
     <ul id="links"></ul>
   </section>

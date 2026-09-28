@@ -117,7 +117,7 @@ cargo test --workspace                     # unit + integration tests
 cd e2e && npm test                         # Playwright e2e (builds the UI, spawns lonkd)
 cd e2e && BASE_URL=https://s.example.com npm test   # against a deployed instance
 # sign-in tests, against the Compose stack from deploy/compose (see the file's header)
-cd e2e && LONK_E2E_AUTH=1 BASE_URL=http://localhost:8000 npx playwright test auth
+cd e2e && LONK_E2E_AUTH=1 BASE_URL=http://localhost:8000 npx playwright test auth roles
 ```
 
 Building `lonkd` requires `web/dist` to exist — `build.rs` fails with the

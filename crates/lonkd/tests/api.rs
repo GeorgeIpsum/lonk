@@ -462,4 +462,8 @@ fn metadata_is_refused_and_lookup_is_absent_while_auth_is_off() {
     client.get(format!("/api/links/{id}")).dispatch().status(),
     Status::NotFound
   );
+  assert_eq!(
+    client.get("/api/whoami").dispatch().status(),
+    Status::NotFound
+  );
 }

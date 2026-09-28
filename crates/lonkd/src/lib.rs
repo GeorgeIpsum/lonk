@@ -85,6 +85,7 @@ pub fn rocket_app_with(
         routes::list_links,
         routes::delete_link,
         routes::get_link,
+        routes::whoami,
         routes::auth_metadata,
         routes::follow_link,
         routes::qr_svg,

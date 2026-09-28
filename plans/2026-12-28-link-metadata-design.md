@@ -312,7 +312,18 @@ metadata; consumers must validate what they read.
   applies its own.
 - `add-machine.sh` takes `--reader` (and `--user` with it for both
   roles), and creates the realm role if the realm predates it.
-- Not built: anything in the web UI, as designed.
+- **Web UI by role** (asked for after the first build). `GET /api/whoami`
+  reports the caller's lonk roles and the page arranges itself: a creator
+  sees the form and their links as before; an admin also gets a Details
+  view with metadata, a switch to list everyone's links, and lookup by
+  slug; a reader-only person gets lookup alone, without metadata. The
+  roles only decide what is drawn. Hiding metadata from the reader view is
+  presentational, since the role can read it through the API. Metadata is
+  rendered with `textContent` in a `<pre>`, never as markup. The web UI
+  still cannot set metadata or `ref`.
+- The Compose scripts now use one Keycloak admin session file per run and
+  remove it afterwards; two scripts running at once used to fail on a
+  shared lock.
 
 Checked: `cargo test --workspace`; the Compose smoke test against
 Keycloak 26.4 with a real `lonk-reader` machine (38 checks); the existing

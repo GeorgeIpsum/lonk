@@ -66,6 +66,14 @@ export interface LinkSummary {
   ref?: string;
 }
 
+/** The caller as the server sees them, from `whoami`. */
+export interface Whoami {
+  sub: string;
+  client: string;
+  /** Any of `lonk-user`, `lonk-admin`, `lonk-reader`. */
+  roles: string[];
+}
+
 /** One link as `getLink` returns it: a list row plus its metadata. */
 export interface LinkDetail extends LinkSummary {
   /**
@@ -139,6 +147,11 @@ export interface LonkClient {
    * a server with auth off.
    */
   getLink(id: string): Promise<LinkDetail>;
+  /**
+   * Who the caller is and which lonk roles they hold, for deciding what to
+   * show. Only on a server with auth on (404 otherwise).
+   */
+  whoami(): Promise<Whoami>;
   /** Delete one of the caller's links. Only on a server with auth on. */
   deleteLink(id: string): Promise<void>;
   /** How to log in to this server, or `null` if it has auth off. */
@@ -210,6 +223,7 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
       return authed<LinkSummary[]>('GET', `${base}/api/links${suffix}`);
     },
     getLink: (id) => authed<LinkDetail>('GET', `${base}/api/links/${encodeURIComponent(id)}`),
+    whoami: () => authed<Whoami>('GET', `${base}/api/whoami`),
     deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
     authMetadata: async () => {
       try {

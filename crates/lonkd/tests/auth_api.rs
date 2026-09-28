@@ -930,3 +930,36 @@ fn the_ref_parameter_is_listed_and_looked_up_but_reveals_no_metadata() {
   assert_eq!(body["ref"], "lonk");
   assert_eq!(body["metadata"]["order"], 7);
 }
+
+#[test]
+fn whoami_reports_the_callers_lonk_roles_and_nothing_else() {
+  let w = world();
+  let mixed = caller(
+    "sub-mixed",
+    "pipeline",
+    &["offline_access", "lonk-reader", "lonk-user"],
+  );
+  for (who, roles) in [
+    (alice(), serde_json::json!(["lonk-user"])),
+    (admin(), serde_json::json!(["lonk-admin"])),
+    (reader(), serde_json::json!(["lonk-reader"])),
+    (mixed, serde_json::json!(["lonk-user", "lonk-reader"])),
+  ] {
+    let res = w.send(&who, Method::Get, "/api/whoami", None);
+    assert_eq!(res.status(), Status::Ok, "{}", who.sub);
+    assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+    let body: Value = res.into_json().unwrap();
+    assert_eq!(body["roles"], roles);
+    assert_eq!(body["sub"], who.sub);
+    assert_eq!(body["client"], who.client);
+  }
+  assert_eq!(
+    w.client.get("/api/whoami").dispatch().status(),
+    Status::Unauthorized
+  );
+  let nobody = caller("sub-nobody", "other-app", &["offline_access"]);
+  assert_eq!(
+    w.send(&nobody, Method::Get, "/api/whoami", None).status(),
+    Status::Forbidden
+  );
+}
