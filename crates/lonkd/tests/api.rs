@@ -269,3 +269,83 @@ fn owner_routes_and_auth_metadata_do_not_exist_while_auth_is_off() {
     Status::NotFound
   );
 }
+
+#[test]
+fn a_link_without_expiry_never_mentions_one() {
+  let client = client();
+  let res = client
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(r#"{"url": "https://example.com/forever"}"#)
+    .dispatch();
+  assert_eq!(res.status(), Status::Created);
+  let body: serde_json::Value = res.into_json().unwrap();
+  assert!(body.get("expires_at").is_none(), "{body}");
+}
+
+#[test]
+fn a_link_with_expiry_redirects_until_then_and_not_after() {
+  let client = client();
+  let res = client
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(r#"{"url": "https://example.com/brief", "expires_in": 1}"#)
+    .dispatch();
+  assert_eq!(res.status(), Status::Created);
+  let body: serde_json::Value = res.into_json().unwrap();
+  let expires_at = body["expires_at"].as_str().expect("expires_at");
+  assert_eq!(
+    expires_at.len(),
+    "2026-01-02 03:04:05".len(),
+    "{expires_at}"
+  );
+  let short = body["short_url"].as_str().unwrap().to_string();
+
+  assert_eq!(client.get(&short).dispatch().status(), Status::SeeOther);
+  std::thread::sleep(std::time::Duration::from_millis(2100));
+  // Gone, and indistinguishable from a link that never existed.
+  let res = client.get(&short).dispatch();
+  assert_eq!(res.status(), Status::NotFound);
+  let gone: serde_json::Value = res.into_json().unwrap();
+  let never: serde_json::Value = client.get("/zzzzzzz").dispatch().into_json().unwrap();
+  assert_eq!(gone, never);
+  assert_eq!(
+    client.get(format!("{short}/qr")).dispatch().status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    client.get(format!("{short}/status")).dispatch().status(),
+    Status::NotFound
+  );
+}
+
+#[test]
+fn expiry_out_of_range_is_rejected() {
+  let client = client();
+  for (body, why) in [
+    (
+      r#"{"url": "https://example.com/x", "expires_in": 0}"#,
+      "at least 1",
+    ),
+    (
+      r#"{"url": "https://example.com/x", "expires_in": 315360001}"#,
+      "too long",
+    ),
+  ] {
+    let res = client
+      .post("/api/links")
+      .header(ContentType::JSON)
+      .body(body)
+      .dispatch();
+    assert_eq!(res.status(), Status::BadRequest, "{body}");
+    let err: serde_json::Value = res.into_json().unwrap();
+    assert!(err["error"].as_str().unwrap().contains(why), "{err}");
+  }
+  // Ten years exactly is allowed.
+  let res = client
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(r#"{"url": "https://example.com/x", "expires_in": 315360000}"#)
+    .dispatch();
+  assert_eq!(res.status(), Status::Created);
+}

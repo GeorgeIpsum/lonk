@@ -5,6 +5,9 @@ pub struct CreateLinkReq {
   pub url: String,
   #[serde(default)]
   pub headers: Vec<(String, String)>,
+  /// Seconds from now until the link stops working. Absent: it never does.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_in: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -16,6 +19,10 @@ pub struct LinkResp {
   // default keeps a newer CLI compatible with pre-headers lonkd responses
   #[serde(default)]
   pub headers: Vec<(String, String)>,
+  /// UTC, `YYYY-MM-DD HH:MM:SS`. Absent on a link that never expires, and
+  /// from a server too old to know about expiry.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -51,6 +58,12 @@ pub struct LinkSummary {
   /// OAuth client the creator used.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub owner_client: Option<String>,
+  /// UTC, `YYYY-MM-DD HH:MM:SS`. Absent on a link that never expires.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_at: Option<String>,
+  /// The link has passed `expires_at` and no longer redirects.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub expired: bool,
 }
 
 #[cfg(test)]
@@ -66,9 +79,12 @@ mod tests {
       headers: vec![],
       owner_sub: None,
       owner_client: None,
+      expires_at: None,
+      expired: false,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));
+    assert!(!json.contains("expire"));
     assert_eq!(serde_json::from_str::<LinkSummary>(&json).unwrap(), row);
   }
 
@@ -90,6 +106,7 @@ mod tests {
       short_url: "/Ab3dEf9".into(),
       qr_url: "/Ab3dEf9/qr".into(),
       headers: vec![("X-A".into(), "1".into())],
+      expires_at: Some("2027-01-02 03:04:05".into()),
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert_eq!(serde_json::from_str::<LinkResp>(&json).unwrap(), resp);
@@ -103,6 +120,22 @@ mod tests {
     )
     .unwrap();
     assert_eq!(resp.headers, vec![]);
+    assert_eq!(resp.expires_at, None);
+  }
+
+  #[test]
+  fn create_req_omits_expiry_unless_asked() {
+    let never = CreateLinkReq {
+      url: "https://e.com/x".into(),
+      headers: vec![],
+      expires_in: None,
+    };
+    assert!(!serde_json::to_string(&never)
+      .unwrap()
+      .contains("expires_in"));
+    let req: CreateLinkReq =
+      serde_json::from_str(r#"{"url":"https://e.com/x","expires_in":3600}"#).unwrap();
+    assert_eq!(req.expires_in, Some(3600));
   }
 
   #[test]

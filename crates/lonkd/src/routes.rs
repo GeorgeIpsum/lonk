@@ -116,13 +116,22 @@ pub fn create_link(
   }
   let headers_json = serde_json::to_string(&body.headers)
     .map_err(|_| api_error(Status::InternalServerError, "header encoding failed"))?;
+  let expires_at = match body.expires_in {
+    Some(secs) => {
+      lonk_core::expiry::validate_expires_in(secs)
+        .map_err(|e| api_error(Status::BadRequest, &e))?;
+      Some(crate::db::now() + secs as i64)
+    }
+    None => None,
+  };
   for _ in 0..8 {
     let id = gen_slug(7);
     if db
-      .insert(&id, parsed.as_str(), &headers_json, owner)
+      .insert(&id, parsed.as_str(), &headers_json, owner, expires_at)
       .map_err(db_error)?
     {
       let resp = LinkResp {
+        expires_at: expires_at.map(lonk_core::expiry::format_utc),
         short_url: format!("/{id}"),
         qr_url: format!("/{id}/qr"),
         url: parsed.into(),
@@ -238,8 +247,9 @@ pub async fn link_status(
   id: &str,
 ) -> Result<Json<StatusResp>, ApiError> {
   let access = admit(gate, auth)?;
-  let url = match db.get_url_owner(id).map_err(db_error)? {
-    Some((url, owner)) if may_manage(&access, owner.as_deref()) => url,
+  // An expired link is gone for everyone, its owner included.
+  let url = match db.get_managed(id).map_err(db_error)? {
+    Some(link) if !link.expired && may_manage(&access, link.owner_sub.as_deref()) => link.url,
     _ => return Err(not_found()),
   };
   let check_url = url.clone();
@@ -302,8 +312,9 @@ pub fn delete_link(
   if access == Access::Open {
     return Err(api_error(Status::NotFound, "Not Found"));
   }
-  match db.get_url_owner(id).map_err(db_error)? {
-    Some((_, owner)) if may_manage(&access, owner.as_deref()) => {}
+  // Expired links can still be deleted: that is how an owner tidies up.
+  match db.get_managed(id).map_err(db_error)? {
+    Some(link) if may_manage(&access, link.owner_sub.as_deref()) => {}
     _ => return Err(not_found()),
   }
   db.delete(id).map_err(db_error)?;
