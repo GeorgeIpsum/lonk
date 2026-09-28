@@ -34,9 +34,13 @@ kc() {
   docker compose exec -T keycloak /opt/keycloak/bin/kcadm.sh "$@" --config /tmp/lonk-kcadm.config
 }
 
-docker compose exec -T keycloak sh -c '/opt/keycloak/bin/kcadm.sh config credentials \
+if ! out=$(docker compose exec -T keycloak sh -c '/opt/keycloak/bin/kcadm.sh config credentials \
   --config /tmp/lonk-kcadm.config --server http://localhost:8080 --realm master \
-  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' >/dev/null
+  --user "$KC_BOOTSTRAP_ADMIN_USERNAME" --password "$KC_BOOTSTRAP_ADMIN_PASSWORD"' 2>&1); then
+  echo "$out" >&2
+  echo "rm-machine: could not log in to Keycloak as the bootstrap admin" >&2
+  exit 1
+fi
 
 id=$(kc get clients -r lonk -q "clientId=$name" --fields id --format csv --noquotes | tr -d '\r')
 [ -n "$id" ] || {
