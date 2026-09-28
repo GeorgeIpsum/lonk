@@ -354,7 +354,7 @@ fn post(client: &Client, body: &str) -> (Status, serde_json::Value) {
   let res = client
     .post("/api/links")
     .header(ContentType::JSON)
-    .body(body.to_string())
+    .body(body)
     .dispatch();
   (res.status(), res.into_json().expect("json body"))
 }

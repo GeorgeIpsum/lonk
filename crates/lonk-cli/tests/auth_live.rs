@@ -17,6 +17,7 @@ const PORT_AUTH: u16 = 8921;
 const PORT_OPEN: u16 = 8922;
 const PORT_PEOPLE: u16 = 8924;
 const PORT_EXPIRY: u16 = 8925;
+const PORT_METADATA: u16 = 8926;
 
 struct ServerGuard(Child);
 
@@ -310,10 +311,10 @@ fn token_reply(
     Ok(jkt) => jkt,
     Err(why) => return bad(why),
   };
-  let role = if client == "ops" {
-    "lonk-admin"
-  } else {
-    "lonk-user"
+  let role = match client.as_str() {
+    "ops" => "lonk-admin",
+    "consumer" => "lonk-reader",
+    _ => "lonk-user",
   };
   let sub = format!("service-account-{client}");
   let token = access_token(
@@ -680,4 +681,144 @@ fn expiry_from_the_flag_and_from_the_profile_default() {
   assert!(!config().contains("expires"), "{}", config());
   cli.ok(&["https://example.com/forever-again"]);
   assert_eq!(newest_expiry(), "-");
+}
+
+/// Where a short link sends people, without following it.
+fn location(short: &str) -> String {
+  let agent = ureq::AgentBuilder::new().redirects(0).build();
+  let res = agent.get(short.trim()).call().expect("short link answers");
+  assert_eq!(res.status(), 303);
+  res.header("Location").unwrap().to_string()
+}
+
+#[test]
+fn metadata_ref_and_the_reader_role() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_METADATA, Some(&issuer.url));
+  let base = base(PORT_METADATA);
+  let cli = Cli::new();
+  cli.ok(&["setup", &base]);
+  cli.ok(&["keygen"]);
+  cli.ok(&["login", "--client-id", "build-server"]);
+  let config = || std::fs::read_to_string(cli.dir.path().join("config.toml")).unwrap();
+  let slug = |short: &str| short.trim().rsplit('/').next().unwrap().to_string();
+  let shown =
+    |cli: &Cli, link: &str| -> Value { serde_json::from_str(&cli.ok(&["show", link])).unwrap() };
+
+  // Bad input is caught before anything is created, and never echoed.
+  let err = cli.fails(
+    &[
+      "--metadata",
+      r#"{"secret": oops}"#,
+      "https://example.com/bad",
+    ],
+    1,
+  );
+  assert!(
+    err.contains("not valid JSON") && !err.contains("oops"),
+    "{err}"
+  );
+  let err = cli.fails(&["--metadata", "[1]", "https://example.com/bad"], 1);
+  assert!(err.contains("must be a JSON object"), "{err}");
+  let err = cli.fails(
+    &["--metadata", "@/no/such/file", "https://example.com/bad"],
+    1,
+  );
+  assert!(err.contains("cannot read"), "{err}");
+  let err = cli.fails(&["--ref=a b", "https://example.com/bad"], 1);
+  assert!(err.contains("invalid ref parameter name"), "{err}");
+  assert_eq!(cli.ok(&["list"]), "");
+
+  // Inline metadata, and a ref parameter with the server's name.
+  let short = cli.ok(&[
+    "--metadata",
+    r#"{"order": 7, "note": "line\u001b[31m"}"#,
+    "--ref",
+    "https://example.com/a?x=1",
+  ]);
+  let id = slug(&short);
+  assert_eq!(
+    location(&short),
+    format!("https://example.com/a?x=1&lonk={id}")
+  );
+  let out = cli.ok(&["show", short.trim()]);
+  assert!(!out.contains('\u{1b}'), "raw escape reached the terminal");
+  let body: Value = serde_json::from_str(&out).unwrap();
+  assert_eq!(body["metadata"]["order"], 7);
+  assert_eq!(body["ref"], "lonk");
+  assert_eq!(body["url"], "https://example.com/a?x=1");
+  // `lonk list` does not show metadata.
+  assert!(!cli.ok(&["list"]).contains("order"));
+
+  // From a file; the same metadata goes on every URL of the invocation.
+  let file = tmp.path().join("meta.json");
+  std::fs::write(&file, r#"{ "batch": "b-1" }"#).unwrap();
+  let arg = format!("@{}", file.display());
+  let out = cli.ok(&[
+    "--metadata",
+    &arg,
+    "https://example.com/1",
+    "https://example.com/2",
+  ]);
+  for short in out.lines() {
+    assert_eq!(shown(&cli, short)["metadata"]["batch"], "b-1");
+    assert_eq!(location(short), shown(&cli, short)["url"]);
+  }
+
+  // A profile default for ref, set without repeating the URL or ending the login.
+  let out = cli.run(&["setup", "--ref=via"]);
+  let stderr = String::from_utf8(out.stderr).unwrap();
+  assert_eq!(out.status.code(), Some(0), "{stderr}");
+  assert!(stderr.contains("?via=<slug>"), "{stderr}");
+  assert!(config().contains("ref = \"via\""), "{}", config());
+  assert!(config().contains("client_id"), "{}", config());
+  let short = cli.ok(&["https://example.com/d"]);
+  assert_eq!(
+    location(&short),
+    format!("https://example.com/d?via={}", slug(&short))
+  );
+  // The flag wins over the default, in both directions.
+  let short = cli.ok(&["--no-ref", "https://example.com/e"]);
+  assert_eq!(location(&short), "https://example.com/e");
+  let short = cli.ok(&["--ref=src", "https://example.com/f"]);
+  assert_eq!(
+    location(&short),
+    format!("https://example.com/f?src={}", slug(&short))
+  );
+  // A clash with the destination's own parameter is the server's to refuse.
+  let err = cli.fails(&["https://example.com/g?via=1"], 2);
+  assert!(err.contains("already has"), "{err}");
+  cli.ok(&["setup", "--ref"]);
+  assert!(config().contains("ref = true"), "{}", config());
+  let short = cli.ok(&["https://example.com/h"]);
+  assert_eq!(
+    location(&short),
+    format!("https://example.com/h?lonk={}", slug(&short))
+  );
+  cli.ok(&["setup", "--no-ref"]);
+  assert!(!config().contains("ref"), "{}", config());
+  let short = cli.ok(&["https://example.com/i"]);
+  assert_eq!(location(&short), "https://example.com/i");
+
+  // A separate consumer: reads any live link by slug, and nothing else.
+  let reader = Cli::new();
+  reader.ok(&["setup", &base]);
+  reader.ok(&["keygen"]);
+  reader.ok(&["login", "--client-id", "consumer"]);
+  assert_eq!(shown(&reader, &id)["metadata"]["order"], 7);
+  let err = reader.fails(&["show", "nosuch1"], 1);
+  assert!(err.contains("no such link"), "{err}");
+  for refused in [
+    &["https://example.com/nope"][..],
+    &["list"],
+    &["rm", &id],
+    &["status", &id],
+  ] {
+    let out = reader.run(refused);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{refused:?} succeeded");
+    assert!(err.contains("lonk-reader"), "{refused:?}: {err}");
+  }
+  assert_eq!(shown(&cli, &id)["id"], id.as_str());
 }
