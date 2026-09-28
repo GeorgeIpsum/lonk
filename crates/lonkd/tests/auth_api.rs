@@ -59,6 +59,7 @@ fn world() -> World {
     clock_skew_secs: 30,
     web_client_id: "lonk-web".into(),
     cli_client_id: "lonk-cli".into(),
+    mtls_cert_header: Some("X-Client-Cert".into()),
   };
   World {
     client: Client::tracked(lonkd::rocket_app(&db_path, Some(cfg))).expect("valid rocket"),
@@ -140,7 +141,10 @@ fn metadata_points_clients_at_the_issuer() {
   let meta: Value = res.into_json().unwrap();
   assert_eq!(meta["resource"], BASE);
   assert_eq!(meta["authorization_servers"][0], ISS);
-  assert_eq!(meta["dpop_bound_access_tokens_required"], true);
+  // This world accepts certificate-bound tokens too, so DPoP is one of two
+  // ways to hold a token, not the only one.
+  assert_eq!(meta["tls_client_certificate_bound_access_tokens"], true);
+  assert_eq!(meta["dpop_bound_access_tokens_required"], false);
 }
 
 #[test]
@@ -467,4 +471,114 @@ fn expired_token_is_refused_with_a_reason() {
     "{challenge}"
   );
   assert!(challenge.contains("expired"), "{challenge}");
+}
+
+// --- certificate-bound tokens (the proxy forwards the verified certificate) ---
+
+const CERT_A: &[u8] = &[0x30, 0x82, 0x01, 0x0a, 1, 2, 3, 4];
+const CERT_B: &[u8] = &[0x30, 0x82, 0x01, 0x0a, 9, 9, 9, 9];
+
+/// Base64 DER, as Caddy's `certificate_der_base64` placeholder produces.
+fn forwarded(der: &[u8]) -> String {
+  const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let mut out = String::new();
+  for chunk in der.chunks(3) {
+    let n = chunk.iter().fold(0u32, |acc, b| (acc << 8) | *b as u32) << (8 * (3 - chunk.len()));
+    for i in 0..4 {
+      if i <= chunk.len() {
+        out.push(ALPHABET[(n >> (18 - 6 * i)) as usize & 63] as char);
+      } else {
+        out.push('=');
+      }
+    }
+  }
+  out
+}
+
+impl World {
+  /// A token for `who` bound to `cert` instead of a DPoP key.
+  fn cert_token(&self, who: &Caller, cert: &[u8]) -> String {
+    let mut claims = token_claims(ISS, "lonk-api", who.sub, who.client, who.roles, "unused");
+    claims["cnf"] = serde_json::json!({"x5t#S256": lonkd_auth::cert::thumbprint(cert)});
+    access_token(&self.issuer, &claims)
+  }
+
+  fn post_with(&self, headers: Vec<Header<'static>>) -> Status {
+    let mut req = self
+      .client
+      .post("/api/links")
+      .header(ContentType::JSON)
+      .body(r#"{"url": "https://example.com/mtls"}"#);
+    for h in headers {
+      req = req.header(h);
+    }
+    req.dispatch().status()
+  }
+}
+
+#[test]
+fn certificate_bound_token_works_with_the_forwarded_certificate() {
+  let w = world();
+  let a = alice();
+  let token = w.cert_token(&a, CERT_A);
+  let bearer = || Header::new("Authorization", format!("Bearer {token}"));
+
+  assert_eq!(
+    w.post_with(vec![
+      bearer(),
+      Header::new("X-Client-Cert", forwarded(CERT_A))
+    ]),
+    Status::Created
+  );
+  // No single-use proof here: the same token and certificate work again.
+  assert_eq!(
+    w.post_with(vec![
+      bearer(),
+      Header::new("X-Client-Cert", forwarded(CERT_A))
+    ]),
+    Status::Created
+  );
+  let rows = w.list(&a, "/api/links");
+  assert_eq!(rows.len(), 2);
+  assert_eq!(rows[0]["owner_client"], "machine-a");
+}
+
+#[test]
+fn certificate_bound_token_is_refused_without_the_right_certificate() {
+  let w = world();
+  let a = alice();
+  let token = w.cert_token(&a, CERT_A);
+  let bearer = || Header::new("Authorization", format!("Bearer {token}"));
+
+  // No certificate, an empty header (what the proxy sends for a client
+  // without one), another certificate, the header under another name, and
+  // two copies of the header.
+  assert_eq!(w.post_with(vec![bearer()]), Status::Unauthorized);
+  assert_eq!(
+    w.post_with(vec![bearer(), Header::new("X-Client-Cert", "")]),
+    Status::Unauthorized
+  );
+  assert_eq!(
+    w.post_with(vec![
+      bearer(),
+      Header::new("X-Client-Cert", forwarded(CERT_B))
+    ]),
+    Status::Unauthorized
+  );
+  assert_eq!(
+    w.post_with(vec![
+      bearer(),
+      Header::new("Client-Cert", forwarded(CERT_A))
+    ]),
+    Status::Unauthorized
+  );
+  assert_eq!(
+    w.post_with(vec![
+      bearer(),
+      Header::new("X-Client-Cert", forwarded(CERT_A)),
+      Header::new("X-Client-Cert", forwarded(CERT_A)),
+    ]),
+    Status::Unauthorized
+  );
+  assert!(w.list(&a, "/api/links").is_empty());
 }
