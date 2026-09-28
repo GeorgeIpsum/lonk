@@ -104,3 +104,4 @@ flake.lock
 # Before adding new lines, see the comment at the top.
 ## Local compose settings
 deploy/compose/.env
+deploy/compose/certs/
