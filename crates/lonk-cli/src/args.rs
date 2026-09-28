@@ -47,6 +47,38 @@ pub enum Cmd {
     /// Slug or full short URL (e.g. Ab3dEf9 or https://s.example.com/Ab3dEf9)
     target: String,
   },
+  /// Create this profile's login key and print its public half (JWK)
+  Keygen {
+    /// Replace an existing key (the old one stops working once re-registered)
+    #[arg(long)]
+    force: bool,
+  },
+  /// Log in to a server that requires authentication
+  Login {
+    /// Machine client to log in as, as registered with the token issuer
+    #[arg(long = "client-id", value_name = "ID")]
+    client_id: Option<String>,
+  },
+  /// Forget this profile's login (the key is kept)
+  Logout,
+  /// List the links you created, newest first
+  List {
+    /// Every link on the server (needs the admin role)
+    #[arg(long, conflicts_with = "owner")]
+    all: bool,
+    /// Links of one owner, by subject id (needs the admin role)
+    #[arg(long, value_name = "SUB")]
+    owner: Option<String>,
+    /// Stop after this many links
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    limit: u32,
+  },
+  /// Delete links you created
+  Rm {
+    /// Slugs or full short URLs
+    #[arg(value_name = "LINK", required = true)]
+    targets: Vec<String>,
+  },
 }
 
 #[cfg(test)]
@@ -100,6 +132,46 @@ mod tests {
     ])
     .unwrap();
     assert_eq!(cli.headers, vec!["X-A: 1", "X-B: 2"]);
+  }
+
+  #[test]
+  fn parses_login_commands() {
+    let cli = Cli::try_parse_from(["lonk", "login", "--client-id", "build-server"]).unwrap();
+    match cli.cmd {
+      Some(Cmd::Login { client_id }) => assert_eq!(client_id.as_deref(), Some("build-server")),
+      other => panic!("expected login, got {other:?}"),
+    }
+    assert!(matches!(
+      Cli::try_parse_from(["lonk", "keygen", "--force"])
+        .unwrap()
+        .cmd,
+      Some(Cmd::Keygen { force: true })
+    ));
+    assert!(matches!(
+      Cli::try_parse_from(["lonk", "logout"]).unwrap().cmd,
+      Some(Cmd::Logout)
+    ));
+  }
+
+  #[test]
+  fn parses_list_and_rm() {
+    match Cli::try_parse_from(["lonk", "list"]).unwrap().cmd {
+      Some(Cmd::List { all, owner, limit }) => {
+        assert!(!all);
+        assert_eq!(owner, None);
+        assert_eq!(limit, 100);
+      }
+      other => panic!("expected list, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from(["lonk", "list", "--all", "--owner", "x"]).is_err());
+    match Cli::try_parse_from(["lonk", "rm", "Ab3dEf9", "https://s.example/Zz9"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Rm { targets }) => assert_eq!(targets.len(), 2),
+      other => panic!("expected rm, got {other:?}"),
+    }
+    assert!(Cli::try_parse_from(["lonk", "rm"]).is_err());
   }
 
   #[test]

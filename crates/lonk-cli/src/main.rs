@@ -1,4 +1,5 @@
 mod args;
+mod auth;
 mod config;
 
 use args::{Cli, Cmd};
@@ -30,9 +31,20 @@ fn run(cli: Cli) -> i32 {
       run_setup(base_url.clone(), profile)
     }
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
+    Some(Cmd::Keygen { force }) => run_keygen(profile_name(&cli), *force),
+    Some(Cmd::Login { client_id }) => run_login(client_id.as_deref(), profile_name(&cli)),
+    Some(Cmd::Logout) => run_logout(profile_name(&cli)),
+    Some(Cmd::List { all, owner, limit }) => {
+      run_list(*all, owner.as_deref(), *limit, cli.profile.as_deref())
+    }
+    Some(Cmd::Rm { targets }) => run_rm(targets, cli.profile.as_deref()),
     None if cli.valid => run_valid(&cli.urls),
     None => run_shorten(&cli),
   }
+}
+
+fn profile_name(cli: &Cli) -> &str {
+  cli.profile.as_deref().unwrap_or("default")
 }
 
 fn run_valid(urls: &[String]) -> i32 {
@@ -116,12 +128,14 @@ fn run_setup(base_url: Option<String>, profile: &str) -> i32 {
       return EXIT_USAGE;
     }
   };
-  cfg.profiles.insert(
-    profile.to_string(),
-    config::Profile {
-      base_url: base.clone(),
-    },
-  );
+  // Pointing a profile at a different server ends its login there.
+  let same_server = cfg.base_url(profile) == Some(base.as_str());
+  if !same_server {
+    cfg
+      .profiles
+      .insert(profile.to_string(), config::Profile::new(base.clone()));
+    auth::forget_token(profile);
+  }
   if let Err(e) = cfg.save(&path) {
     eprintln!("{e}");
     return EXIT_USAGE;
@@ -174,15 +188,15 @@ fn run_shorten(cli: &Cli) -> i32 {
     return EXIT_USAGE;
   }
 
-  // 3. resolve base url from profile
-  let base = match resolve_base_url(cli.profile.as_deref()) {
-    Ok(b) => b,
+  // 3. resolve the server (and login, if any) from the profile
+  let target = match resolve_target(cli.profile.as_deref()) {
+    Ok(t) => t,
     Err(code) => return code,
   };
 
   // 4. shorten in input order, fail fast
   for (i, url) in cli.urls.iter().enumerate() {
-    match shorten_one(&base, url, &headers) {
+    match shorten_one(&target, url, &headers) {
       Ok(short) => {
         if i > 0 && cli.qr {
           println!();
@@ -217,12 +231,9 @@ fn resolve_base_url(profile: Option<&str>) -> Result<String, i32> {
   match prompt_base_url() {
     Some(raw) => match normalize_base_url(&raw) {
       Ok(base) => {
-        cfg.profiles.insert(
-          "default".into(),
-          config::Profile {
-            base_url: base.clone(),
-          },
-        );
+        cfg
+          .profiles
+          .insert("default".into(), config::Profile::new(base.clone()));
         cfg.save(&path).map_err(|e| {
           eprintln!("{e}");
           EXIT_USAGE
@@ -254,6 +265,98 @@ fn extract_slug(target: &str) -> Result<String, String> {
     .ok_or_else(|| format!("no slug in url {target:?}"))
 }
 
+/// A profile resolved to a server, plus its login if it has one.
+struct Target {
+  base: String,
+  session: Option<auth::Session>,
+}
+
+const LOGIN_HINT: &str =
+  "this server requires login: run `lonk keygen`, then `lonk login --client-id <id>`";
+
+/// Resolve the profile's server and login; Err carries the exit code (already reported).
+fn resolve_target(profile: Option<&str>) -> Result<Target, i32> {
+  let base = resolve_base_url(profile)?;
+  let name = profile.unwrap_or("default");
+  let cfg = config::Config::load(&config::config_path()).map_err(|e| {
+    eprintln!("{e}");
+    EXIT_USAGE
+  })?;
+  let session = match cfg.profiles.get(name) {
+    Some(config::Profile {
+      client_id: Some(client_id),
+      issuer: Some(issuer),
+      ..
+    }) => Some(auth::Session::open(name, client_id, issuer).map_err(|e| {
+      eprintln!("{e}");
+      EXIT_USAGE
+    })?),
+    _ => None,
+  };
+  Ok(Target { base, session })
+}
+
+enum CallError {
+  /// The server answered with this status; the message is its `error` text.
+  Status(u16, String),
+  /// No answer from the server, or no token from the issuer.
+  Other(String),
+}
+
+impl CallError {
+  fn message(self) -> String {
+    match self {
+      CallError::Status(_, msg) | CallError::Other(msg) => msg,
+    }
+  }
+}
+
+/// One API request, authenticated when the profile is logged in.
+fn call(
+  target: &Target,
+  method: &str,
+  path: &str,
+  body: Option<&serde_json::Value>,
+) -> Result<ureq::Response, CallError> {
+  let url = format!("{}{path}", target.base);
+  let mut retried = false;
+  loop {
+    let mut req = ureq::request(method, &url);
+    if let Some(session) = &target.session {
+      let (authorization, proof) = session.headers(method, &url).map_err(CallError::Other)?;
+      req = req.set("Authorization", &authorization).set("DPoP", &proof);
+    }
+    let result = match body {
+      Some(body) => req.send_json(body),
+      None => req.call(),
+    };
+    let (code, resp) = match result {
+      Ok(resp) => return Ok(resp),
+      Err(ureq::Error::Transport(t)) => return Err(CallError::Other(t.to_string())),
+      Err(ureq::Error::Status(code, resp)) => (code, resp),
+    };
+    if code == 401 {
+      match &target.session {
+        None => return Err(CallError::Status(code, LOGIN_HINT.to_string())),
+        // The cached token may have been made useless early (issuer keys
+        // rotated, say): get a new one and try once more.
+        Some(session) if !retried => {
+          session.forget_token();
+          retried = true;
+          continue;
+        }
+        Some(_) => {}
+      }
+    }
+    let msg = resp
+      .into_json::<serde_json::Value>()
+      .ok()
+      .and_then(|v| v["error"].as_str().map(String::from))
+      .unwrap_or_else(|| format!("server returned {code}"));
+    return Err(CallError::Status(code, msg));
+  }
+}
+
 fn run_status(target: &str, profile: Option<&str>) -> i32 {
   let slug = match extract_slug(target) {
     Ok(slug) => slug,
@@ -262,11 +365,11 @@ fn run_status(target: &str, profile: Option<&str>) -> i32 {
       return EXIT_USAGE;
     }
   };
-  let base = match resolve_base_url(profile) {
-    Ok(base) => base,
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
     Err(code) => return code,
   };
-  match ureq::get(&format!("{base}/{slug}/status")).call() {
+  match call(&target, "GET", &format!("/{slug}/status"), None) {
     Ok(resp) => {
       let body: lonk_core::types::StatusResp = match resp.into_json() {
         Ok(body) => body,
@@ -287,16 +390,12 @@ fn run_status(target: &str, profile: Option<&str>) -> i32 {
         EXIT_USAGE
       }
     }
-    Err(ureq::Error::Status(404, _)) => {
+    Err(CallError::Status(404, _)) => {
       eprintln!("no such link: {slug}");
       EXIT_USAGE
     }
-    Err(ureq::Error::Status(code, _)) => {
-      eprintln!("server returned {code}");
-      EXIT_NETWORK
-    }
-    Err(ureq::Error::Transport(t)) => {
-      eprintln!("{t}");
+    Err(e) => {
+      eprintln!("{}", e.message());
       EXIT_NETWORK
     }
   }
@@ -304,30 +403,257 @@ fn run_status(target: &str, profile: Option<&str>) -> i32 {
 
 /// POST one url; Ok(full short url), Err((exit code, message)).
 fn shorten_one(
-  base: &str,
+  target: &Target,
   url: &str,
   headers: &[(String, String)],
 ) -> Result<String, (i32, String)> {
-  let resp = ureq::post(&format!("{base}/api/links"))
-    .send_json(&lonk_core::types::CreateLinkReq {
-      url: url.to_string(),
-      headers: headers.to_vec(),
-    })
-    .map_err(|e| match e {
-      ureq::Error::Status(code, resp) => {
-        let msg = resp
-          .into_json::<serde_json::Value>()
-          .ok()
-          .and_then(|v| v["error"].as_str().map(String::from))
-          .unwrap_or_else(|| format!("server returned {code}"));
-        (EXIT_NETWORK, msg)
-      }
-      ureq::Error::Transport(t) => (EXIT_NETWORK, t.to_string()),
-    })?;
+  let body = serde_json::to_value(lonk_core::types::CreateLinkReq {
+    url: url.to_string(),
+    headers: headers.to_vec(),
+  })
+  .map_err(|e| (EXIT_USAGE, e.to_string()))?;
+  let resp =
+    call(target, "POST", "/api/links", Some(&body)).map_err(|e| (EXIT_NETWORK, e.message()))?;
   let body: lonk_core::types::LinkResp = resp
     .into_json()
     .map_err(|e| (EXIT_NETWORK, format!("bad response: {e}")))?;
-  Ok(format!("{base}{}", body.short_url))
+  Ok(format!("{}{}", target.base, body.short_url))
+}
+
+fn run_keygen(profile: &str, force: bool) -> i32 {
+  let existing = match auth::Key::load(profile) {
+    Ok(key) => key,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  let key = match existing {
+    Some(key) if !force => {
+      eprintln!("profile '{profile}' already has a key; its public half is below (use --force to replace it)");
+      key
+    }
+    _ => {
+      let key = auth::Key::generate();
+      match key.save(profile) {
+        Ok(path) => eprintln!(
+          "private key for profile '{profile}' written to {}",
+          path.display()
+        ),
+        Err(e) => {
+          eprintln!("{e}");
+          return EXIT_USAGE;
+        }
+      }
+      // A new key is a new identity: any token bound to the old one is dead.
+      auth::forget_token(profile);
+      key
+    }
+  };
+  eprintln!(
+    "register this public key with the token issuer, then run: lonk login --client-id <id>"
+  );
+  println!("{}", key.public_jwk());
+  EXIT_OK
+}
+
+fn run_login(client_id: Option<&str>, profile: &str) -> i32 {
+  let Some(client_id) = client_id else {
+    eprintln!(
+      "interactive login is not available yet; pass --client-id <id> to log in as a machine client"
+    );
+    return EXIT_USAGE;
+  };
+  let path = config::config_path();
+  let mut cfg = match config::Config::load(&path) {
+    Ok(cfg) => cfg,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  let Some(base) = cfg
+    .base_url(profile)
+    .map(|b| b.trim_end_matches('/').to_string())
+  else {
+    eprintln!("profile '{profile}' not found; run: lonk setup --profile {profile} <base-url>");
+    return EXIT_USAGE;
+  };
+  let issuer = match auth::discover_issuer(&base) {
+    Ok(Some(issuer)) => issuer,
+    Ok(None) => {
+      eprintln!("{base} does not require login");
+      return EXIT_USAGE;
+    }
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_NETWORK;
+    }
+  };
+  let session = match auth::Session::open(profile, client_id, &issuer) {
+    Ok(session) => session,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  // Prove the login works before recording it.
+  session.forget_token();
+  if let Err(e) = session.token() {
+    eprintln!("{e}");
+    return EXIT_NETWORK;
+  }
+  if let Some(entry) = cfg.profiles.get_mut(profile) {
+    entry.client_id = Some(client_id.to_string());
+    entry.issuer = Some(issuer.clone());
+  }
+  if let Err(e) = cfg.save(&path) {
+    eprintln!("{e}");
+    return EXIT_USAGE;
+  }
+  eprintln!("profile '{profile}' logged in to {base} as '{client_id}' (issuer {issuer})");
+  EXIT_OK
+}
+
+fn run_logout(profile: &str) -> i32 {
+  let path = config::config_path();
+  let mut cfg = match config::Config::load(&path) {
+    Ok(cfg) => cfg,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  auth::forget_token(profile);
+  match cfg.profiles.get_mut(profile) {
+    Some(entry) if entry.client_id.is_some() => {
+      entry.client_id = None;
+      entry.issuer = None;
+      if let Err(e) = cfg.save(&path) {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
+      eprintln!("profile '{profile}' logged out (its key is kept)");
+    }
+    _ => eprintln!("profile '{profile}' was not logged in"),
+  }
+  EXIT_OK
+}
+
+/// Largest page the server serves.
+const LIST_PAGE: u32 = 500;
+
+fn run_list(all: bool, owner: Option<&str>, limit: u32, profile: Option<&str>) -> i32 {
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  let show_owner = all || owner.is_some();
+  let mut remaining = limit;
+  let mut before: Option<String> = None;
+  while remaining > 0 {
+    let page = remaining.min(LIST_PAGE);
+    let mut path = format!("/api/links?limit={page}");
+    if all {
+      path.push_str("&all=true");
+    }
+    // Subject ids and slugs are URL-safe in practice, but encode the few
+    // characters that would change the query's meaning.
+    let encode = |v: &str| {
+      v.replace('%', "%25")
+        .replace('&', "%26")
+        .replace('#', "%23")
+        .replace('+', "%2B")
+        .replace(' ', "%20")
+    };
+    if let Some(owner) = owner {
+      path.push_str(&format!("&owner={}", encode(owner)));
+    }
+    if let Some(before) = &before {
+      path.push_str(&format!("&before={}", encode(before)));
+    }
+    let rows: Vec<lonk_core::types::LinkSummary> = match call(&target, "GET", &path, None) {
+      Ok(resp) => match resp.into_json() {
+        Ok(rows) => rows,
+        Err(e) => {
+          eprintln!("bad response: {e}");
+          return EXIT_NETWORK;
+        }
+      },
+      Err(CallError::Status(404, _)) => {
+        eprintln!(
+          "{} does not track link owners (authentication is off)",
+          target.base
+        );
+        return EXIT_USAGE;
+      }
+      Err(CallError::Status(403, msg)) => {
+        eprintln!("{msg}");
+        return EXIT_USAGE;
+      }
+      Err(e) => {
+        eprintln!("{}", e.message());
+        return EXIT_NETWORK;
+      }
+    };
+    for row in &rows {
+      let mut line = format!(
+        "{}/{}\t{}\t{}",
+        target.base, row.id, row.url, row.created_at
+      );
+      if show_owner {
+        line.push('\t');
+        line.push_str(row.owner_client.as_deref().unwrap_or("-"));
+      }
+      println!("{line}");
+    }
+    if (rows.len() as u32) < page {
+      break;
+    }
+    remaining -= page;
+    before = rows.last().map(|r| r.id.clone());
+  }
+  EXIT_OK
+}
+
+fn run_rm(targets: &[String], profile: Option<&str>) -> i32 {
+  let mut slugs = Vec::new();
+  for target in targets {
+    match extract_slug(target) {
+      Ok(slug) => slugs.push(slug),
+      Err(e) => {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
+    }
+  }
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  for slug in slugs {
+    match call(&target, "DELETE", &format!("/api/links/{slug}"), None) {
+      Ok(_) => println!("deleted {slug}"),
+      // The route itself is missing, as opposed to the link.
+      Err(CallError::Status(404, msg)) if msg == "Not Found" => {
+        eprintln!(
+          "{} cannot delete links (authentication is off)",
+          target.base
+        );
+        return EXIT_USAGE;
+      }
+      Err(CallError::Status(404, _)) => {
+        // Also what the server says about links that belong to someone else.
+        eprintln!("no such link: {slug}");
+        return EXIT_USAGE;
+      }
+      Err(e) => {
+        eprintln!("{slug}: {}", e.message());
+        return EXIT_NETWORK;
+      }
+    }
+  }
+  EXIT_OK
 }
 
 /// Print the short url, plus a QR code (unicode to stdout, or SVG to stdout
