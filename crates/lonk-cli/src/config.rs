@@ -17,6 +17,15 @@ pub struct Profile {
   /// Token issuer pinned at login.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub issuer: Option<String>,
+  /// Extra CA certificate (PEM file) to trust for this server and its issuer.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ca_cert: Option<String>,
+  /// TLS client certificate and key (PEM files) this profile logs in with,
+  /// instead of a DPoP key.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_cert: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_key: Option<String>,
 }
 
 impl Profile {
@@ -25,7 +34,18 @@ impl Profile {
       base_url,
       client_id: None,
       issuer: None,
+      ca_cert: None,
+      client_cert: None,
+      client_key: None,
     }
+  }
+
+  /// Forget the login, keeping the server and its CA.
+  pub fn log_out(&mut self) {
+    self.client_id = None;
+    self.issuer = None;
+    self.client_cert = None;
+    self.client_key = None;
   }
 }
 
@@ -82,6 +102,9 @@ mod tests {
         base_url: "https://links.corp.example".into(),
         client_id: Some("build-server".into()),
         issuer: Some("https://id.corp.example/realms/lonk".into()),
+        ca_cert: Some("/etc/lonk/ca.pem".into()),
+        client_cert: Some("/etc/lonk/client.pem".into()),
+        client_key: Some("/etc/lonk/client.key".into()),
       },
     );
     cfg.save(&path).unwrap();

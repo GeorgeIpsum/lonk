@@ -1,6 +1,7 @@
 mod args;
 mod auth;
 mod config;
+mod net;
 
 use args::{Cli, Cmd};
 use clap::Parser;
@@ -26,13 +27,21 @@ fn main() {
 
 fn run(cli: Cli) -> i32 {
   match &cli.cmd {
-    Some(Cmd::Setup { base_url }) => {
+    Some(Cmd::Setup { base_url, cacert }) => {
       let profile = cli.profile.as_deref().unwrap_or("default");
-      run_setup(base_url.clone(), profile)
+      run_setup(base_url.clone(), cacert.as_deref(), profile)
     }
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
     Some(Cmd::Keygen { force }) => run_keygen(profile_name(&cli), *force),
-    Some(Cmd::Login { client_id }) => run_login(client_id.as_deref(), profile_name(&cli)),
+    Some(Cmd::Login {
+      client_id,
+      cert,
+      key,
+    }) => run_login(
+      client_id.as_deref(),
+      cert.as_deref().zip(key.as_deref()),
+      profile_name(&cli),
+    ),
     Some(Cmd::Logout) => run_logout(profile_name(&cli)),
     Some(Cmd::List { all, owner, limit }) => {
       run_list(*all, owner.as_deref(), *limit, cli.profile.as_deref())
@@ -103,7 +112,16 @@ fn normalize_base_url(raw: &str) -> Result<String, String> {
   Ok(parsed.as_str().trim_end_matches('/').to_string())
 }
 
-fn run_setup(base_url: Option<String>, profile: &str) -> i32 {
+/// An existing file's absolute path, so the profile works from any directory.
+fn absolute(path: &str) -> Result<String, String> {
+  std::fs::canonicalize(path)
+    .map_err(|e| format!("cannot read {path}: {e}"))?
+    .to_str()
+    .map(str::to_string)
+    .ok_or_else(|| format!("{path} is not a UTF-8 path"))
+}
+
+fn run_setup(base_url: Option<String>, cacert: Option<&str>, profile: &str) -> i32 {
   let raw = match base_url.or_else(prompt_base_url) {
     Some(url) => url,
     None => {
@@ -118,6 +136,19 @@ fn run_setup(base_url: Option<String>, profile: &str) -> i32 {
       eprintln!("{e}");
       return EXIT_USAGE;
     }
+  };
+
+  // Check the CA file now, not on the first request.
+  let cacert = match cacert.map(|file| {
+    let file = absolute(file)?;
+    net::agent(Some(&file), None).map(|_| file)
+  }) {
+    Some(Ok(file)) => Some(file),
+    Some(Err(e)) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+    None => None,
   };
 
   let path = config::config_path();
@@ -135,6 +166,9 @@ fn run_setup(base_url: Option<String>, profile: &str) -> i32 {
       .profiles
       .insert(profile.to_string(), config::Profile::new(base.clone()));
     auth::forget_token(profile);
+  }
+  if let (Some(cacert), Some(entry)) = (cacert, cfg.profiles.get_mut(profile)) {
+    entry.ca_cert = Some(cacert);
   }
   if let Err(e) = cfg.save(&path) {
     eprintln!("{e}");
@@ -268,32 +302,51 @@ fn extract_slug(target: &str) -> Result<String, String> {
 /// A profile resolved to a server, plus its login if it has one.
 struct Target {
   base: String,
+  agent: ureq::Agent,
   session: Option<auth::Session>,
 }
 
 const LOGIN_HINT: &str =
   "this server requires login: run `lonk keygen`, then `lonk login --client-id <id>`";
 
+/// Open the login a profile records, if any, over the right kind of agent.
+fn open_session(name: &str, profile: &config::Profile) -> Result<Option<auth::Session>, String> {
+  let (Some(client_id), Some(issuer)) = (&profile.client_id, &profile.issuer) else {
+    return Ok(None);
+  };
+  let ca = profile.ca_cert.as_deref();
+  Ok(Some(match (&profile.client_cert, &profile.client_key) {
+    (Some(cert), Some(key)) => {
+      auth::Session::with_certificate(name, client_id, issuer, net::agent(ca, Some((cert, key)))?)
+    }
+    _ => auth::Session::with_key(name, client_id, issuer, net::agent(ca, None)?)?,
+  }))
+}
+
 /// Resolve the profile's server and login; Err carries the exit code (already reported).
 fn resolve_target(profile: Option<&str>) -> Result<Target, i32> {
   let base = resolve_base_url(profile)?;
   let name = profile.unwrap_or("default");
-  let cfg = config::Config::load(&config::config_path()).map_err(|e| {
+  let report = |e: String| {
     eprintln!("{e}");
     EXIT_USAGE
-  })?;
-  let session = match cfg.profiles.get(name) {
-    Some(config::Profile {
-      client_id: Some(client_id),
-      issuer: Some(issuer),
-      ..
-    }) => Some(auth::Session::open(name, client_id, issuer).map_err(|e| {
-      eprintln!("{e}");
-      EXIT_USAGE
-    })?),
-    _ => None,
   };
-  Ok(Target { base, session })
+  let cfg = config::Config::load(&config::config_path()).map_err(report)?;
+  let entry = cfg.profiles.get(name);
+  let session = match entry {
+    Some(entry) => open_session(name, entry).map_err(report)?,
+    None => None,
+  };
+  let agent = match &session {
+    // A certificate login must present the certificate on every request.
+    Some(session) => session.agent().clone(),
+    None => net::agent(entry.and_then(|e| e.ca_cert.as_deref()), None).map_err(report)?,
+  };
+  Ok(Target {
+    base,
+    agent,
+    session,
+  })
 }
 
 enum CallError {
@@ -321,10 +374,11 @@ fn call(
   let url = format!("{}{path}", target.base);
   let mut retried = false;
   loop {
-    let mut req = ureq::request(method, &url);
+    let mut req = target.agent.request(method, &url);
     if let Some(session) = &target.session {
-      let (authorization, proof) = session.headers(method, &url).map_err(CallError::Other)?;
-      req = req.set("Authorization", &authorization).set("DPoP", &proof);
+      for (name, value) in session.headers(method, &url).map_err(CallError::Other)? {
+        req = req.set(name, &value);
+      }
     }
     let result = match body {
       Some(body) => req.send_json(body),
@@ -457,7 +511,7 @@ fn run_keygen(profile: &str, force: bool) -> i32 {
   EXIT_OK
 }
 
-fn run_login(client_id: Option<&str>, profile: &str) -> i32 {
+fn run_login(client_id: Option<&str>, certificate: Option<(&str, &str)>, profile: &str) -> i32 {
   let Some(client_id) = client_id else {
     eprintln!(
       "interactive login is not available yet; pass --client-id <id> to log in as a machine client"
@@ -472,14 +526,36 @@ fn run_login(client_id: Option<&str>, profile: &str) -> i32 {
       return EXIT_USAGE;
     }
   };
-  let Some(base) = cfg
-    .base_url(profile)
-    .map(|b| b.trim_end_matches('/').to_string())
-  else {
+  let Some(entry) = cfg.profiles.get(profile).cloned() else {
     eprintln!("profile '{profile}' not found; run: lonk setup --profile {profile} <base-url>");
     return EXIT_USAGE;
   };
-  let issuer = match auth::discover_issuer(&base) {
+  let base = entry.base_url.trim_end_matches('/').to_string();
+  let ca = entry.ca_cert.as_deref();
+
+  // The agent that will carry this login: with the certificate, if that is
+  // how the machine authenticates.
+  let certificate = match certificate.map(|(cert, key)| Ok((absolute(cert)?, absolute(key)?))) {
+    Some(Ok(files)) => Some(files),
+    Some(Err(e)) => {
+      let e: String = e;
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+    None => None,
+  };
+  let agent = match net::agent(
+    ca,
+    certificate.as_ref().map(|(c, k)| (c.as_str(), k.as_str())),
+  ) {
+    Ok(agent) => agent,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+
+  let issuer = match auth::discover_issuer(&agent, &base) {
     Ok(Some(issuer)) => issuer,
     Ok(None) => {
       eprintln!("{base} does not require login");
@@ -490,11 +566,15 @@ fn run_login(client_id: Option<&str>, profile: &str) -> i32 {
       return EXIT_NETWORK;
     }
   };
-  let session = match auth::Session::open(profile, client_id, &issuer) {
-    Ok(session) => session,
-    Err(e) => {
-      eprintln!("{e}");
-      return EXIT_USAGE;
+  let session = if certificate.is_some() {
+    auth::Session::with_certificate(profile, client_id, &issuer, agent)
+  } else {
+    match auth::Session::with_key(profile, client_id, &issuer, agent) {
+      Ok(session) => session,
+      Err(e) => {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
     }
   };
   // Prove the login works before recording it.
@@ -506,12 +586,20 @@ fn run_login(client_id: Option<&str>, profile: &str) -> i32 {
   if let Some(entry) = cfg.profiles.get_mut(profile) {
     entry.client_id = Some(client_id.to_string());
     entry.issuer = Some(issuer.clone());
+    (entry.client_cert, entry.client_key) = certificate.clone().unzip();
   }
   if let Err(e) = cfg.save(&path) {
     eprintln!("{e}");
     return EXIT_USAGE;
   }
-  eprintln!("profile '{profile}' logged in to {base} as '{client_id}' (issuer {issuer})");
+  let how = if certificate.is_some() {
+    "its TLS client certificate"
+  } else {
+    "its key"
+  };
+  eprintln!(
+    "profile '{profile}' logged in to {base} as '{client_id}' with {how} (issuer {issuer})"
+  );
   EXIT_OK
 }
 
@@ -527,8 +615,7 @@ fn run_logout(profile: &str) -> i32 {
   auth::forget_token(profile);
   match cfg.profiles.get_mut(profile) {
     Some(entry) if entry.client_id.is_some() => {
-      entry.client_id = None;
-      entry.issuer = None;
+      entry.log_out();
       if let Err(e) = cfg.save(&path) {
         eprintln!("{e}");
         return EXIT_USAGE;
