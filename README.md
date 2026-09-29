@@ -28,7 +28,11 @@ set `LONK_DB` to override the path.
 | `GET /<id>/qr`      | SVG QR code for the short link                             |
 | `GET /<id>/status`  | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
 
-With [authentication](#authentication) on, these are added:
+With [authentication](#authentication) on, `POST /api/links` and
+`GET /<id>/status` need an access token (`401` without one; the status
+check is for the link's owner or an admin). Following a link, its QR code
+and `POST /api/valid` stay public. These routes are added, all needing a
+token:
 
 | Endpoint            | Description                                               |
 | ------------------- | --------------------------------------------------------- |
