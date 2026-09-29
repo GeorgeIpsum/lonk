@@ -19,6 +19,7 @@ const PORT_PEOPLE: u16 = 8924;
 const PORT_EXPIRY: u16 = 8925;
 const PORT_METADATA: u16 = 8926;
 const PORT_POINTERS: u16 = 8927;
+const PORT_LIMITS: u16 = 8928;
 
 struct ServerGuard(Child);
 
@@ -905,4 +906,109 @@ fn pointers_from_the_cli() {
   assert!(!config().contains("pointable"), "{}", config());
   let err = user.fails(&["setup", "--pointable", "maybe"], 1);
   assert!(err.contains("yes, no or server"), "{err}");
+}
+
+#[test]
+fn pointer_limits_from_the_cli() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_LIMITS, Some(&issuer.url));
+  let base = base(PORT_LIMITS);
+  let login = |client: &str| {
+    let cli = Cli::new();
+    cli.ok(&["setup", &base]);
+    cli.ok(&["keygen"]);
+    cli.ok(&["login", "--client-id", client]);
+    cli
+  };
+  let (user, ops) = (login("build-server"), login("ops"));
+  let config = || std::fs::read_to_string(user.dir.path().join("config.toml")).unwrap();
+  let shown = |cli: &Cli, link: &str| -> Value {
+    serde_json::from_str(&cli.ok(&["show", link.trim()])).unwrap()
+  };
+
+  // A limit asks for a pointable link by itself.
+  let link = user.ok(&[
+    "--max-live-pointers",
+    "1",
+    "--max-total-pointers",
+    "2",
+    "https://example.com/limited",
+  ]);
+  let detail = shown(&user, &link);
+  assert_eq!(detail["pointable"], true);
+  assert_eq!(detail["max_live_pointers"], 1);
+  assert_eq!(detail["max_total_pointers"], 2);
+  // Its owner is not told how many pointers there are; an admin is.
+  assert!(detail.get("pointers").is_none());
+
+  let first = ops.ok(&["point", link.trim()]);
+  let err = ops.fails(&["point", link.trim()], 1);
+  assert!(err.contains("limit of live pointers"), "{err}");
+  assert_eq!(shown(&ops, &link)["pointers"]["live"], 1);
+  // Deleting the pointer frees the live slot; the second uses up the total.
+  ops.ok(&["rm", first.trim()]);
+  let second = ops.ok(&["point", link.trim()]);
+  ops.ok(&["rm", second.trim()]);
+  let err = ops.fails(&["point", link.trim()], 1);
+  assert!(err.contains("limit of pointers"), "{err}");
+  let counts = shown(&ops, &link)["pointers"].clone();
+  assert_eq!(counts, serde_json::json!({"live": 0, "total": 2}));
+
+  // Bad values never reach the server.
+  for bad in ["0", "65536", "many", "-1"] {
+    let flag = format!("--max-live-pointers={bad}");
+    let err = user.fails(&[&flag, "https://example.com/bad"], 1);
+    assert!(err.contains("from 1 to 65535"), "{err}");
+  }
+
+  // Profile defaults go with links the profile makes pointable.
+  let out = user.run(&[
+    "setup",
+    "--pointable",
+    "yes",
+    "--max-live-pointers",
+    "3",
+    "--max-total-pointers",
+    "none",
+  ]);
+  let stderr = String::from_utf8(out.stderr).unwrap();
+  assert_eq!(out.status.code(), Some(0), "{stderr}");
+  assert!(stderr.contains("at most 3 pointer(s) live"), "{stderr}");
+  assert!(
+    config().contains(r#"max_live_pointers = "3""#),
+    "{}",
+    config()
+  );
+  assert!(
+    config().contains(r#"max_total_pointers = "none""#),
+    "{}",
+    config()
+  );
+  let by_default = shown(&user, &user.ok(&["https://example.com/by-default"]));
+  assert_eq!(by_default["max_live_pointers"], 3);
+  assert!(by_default.get("max_total_pointers").is_none());
+  // The flag overrides the profile, and a link made not pointable gets none.
+  let own = shown(
+    &user,
+    &user.ok(&["--max-live-pointers", "none", "https://example.com/own"]),
+  );
+  assert_eq!(own["pointable"], true);
+  assert!(own.get("max_live_pointers").is_none());
+  let closed = shown(
+    &user,
+    &user.ok(&["--no-pointable", "https://example.com/closed"]),
+  );
+  assert!(closed.get("pointable").is_none() && closed.get("max_live_pointers").is_none());
+
+  user.ok(&[
+    "setup",
+    "--max-live-pointers",
+    "server",
+    "--max-total-pointers",
+    "server",
+  ]);
+  assert!(!config().contains("max_"), "{}", config());
+  let err = user.fails(&["setup", "--max-live-pointers", "lots"], 1);
+  assert!(err.contains("none or server"), "{err}");
 }
