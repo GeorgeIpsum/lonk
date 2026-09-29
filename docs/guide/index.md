@@ -9,6 +9,21 @@ lonk is a self-hosted link shortener: a REST API for creating short links
 checks, a `lonk` command-line client, and an embeddable web UI — all served
 from a single Rust binary with a SQLite database.
 
+Beyond plain short links, all optional:
+
+- **[Authentication](auth.md):** OAuth access tokens bound to the client
+  (DPoP or a TLS client certificate), issued by Keycloak or another
+  provider. Links record who made them, and three roles (user, admin,
+  read-only) decide who can do what.
+- **[Expiry](server.md#expiry):** a link can stop working after a set
+  time, with a default per CLI profile.
+- **[Metadata](server.md#metadata):** a link can carry a JSON object that
+  only API consumers can read back, and can
+  [tell its destination which link was used](server.md#telling-the-destination-which-link-was-used).
+- **[Pointers](server.md#post-apilinksidpointers):** an admin can give an
+  expired link a working successor, within
+  [limits](server.md#pointer-limits) the link's creator sets.
+
 ## Quick start
 
 ```bash
@@ -28,15 +43,19 @@ your first short link.
 ## Guide
 
 - [Running the server](server.md) — `lonkd`, environment variables, full
-  API reference with request/response examples.
-- [The `lonk` CLI](cli.md) — install, `setup`, shortening URLs, headers,
-  QR codes, `status`, logging in, `list`, `rm`, exit codes.
+  API reference with request/response examples: creating links, expiry,
+  metadata, lookups, pointers and their limits.
+- [The `lonk` CLI](cli.md) — install, `setup` and per-profile defaults,
+  shortening URLs, expiry, metadata and `show`, `--ref`, pointers and
+  `point`, headers, QR codes, `status`, logging in, `list`, `rm`, exit
+  codes.
 - [Custom response headers](headers.md) — what they can and can't do,
   use cases, validation rules.
 - [Customizing the UI](customizing.md) — the bundled web UI, hot-reload
   development, and serving your own UI via `LONK_WEB_DIR`.
 - [Authentication](auth.md) — requiring OAuth tokens bound to a client
-  key (DPoP) for link creation, with Keycloak set up alongside; link
-  ownership, roles, revoking a client.
+  key (DPoP) or a TLS client certificate, with Keycloak set up alongside;
+  signing in as a person or a machine, link ownership, the user, admin
+  and read-only roles and what each sees in the web UI, revoking a client.
 - [Deployment](deployment.md) — running `lonkd` as a systemd service or
   launchd daemon, logs, exposure caveats, backups.

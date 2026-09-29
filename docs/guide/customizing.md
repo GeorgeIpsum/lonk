@@ -162,5 +162,10 @@ If your project already has a bundler and vendors (or workspace-links)
 ```
 
 `createClient()` also exposes `validateUrl(url)` and `linkStatus(id)`,
-mirroring `POST /api/valid` and `GET /<id>/status` — see [Running the
-server](server.md) for the full API reference.
+mirroring `POST /api/valid` and `GET /<id>/status`. With
+[authentication](auth.md) on it adds `listLinks()`, `getLink(id)` (one
+link with its metadata), `deleteLink(id)`, `createPointer(id)` and
+`whoami()`, which is how the bundled UI decides what to show for each
+role. `createLink` takes the optional `expires_in`, `metadata`, `ref`,
+`pointable`, `max_live_pointers` and `max_total_pointers` members. See
+[Running the server](server.md) for the full API reference.

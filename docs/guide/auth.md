@@ -269,8 +269,8 @@ Authorization: DPoP <access_token>
 DPoP: <proof>
 ```
 
-The proof is a JWT with header `{"typ": "dpop+jwt", "alg": "ES256", "jwk":
-<the public key>}` and claims:
+The proof is a JWT with header
+`{"typ": "dpop+jwt", "alg": "ES256", "jwk": [the public key]}` and claims:
 
 | Claim | Value |
 | --- | --- |

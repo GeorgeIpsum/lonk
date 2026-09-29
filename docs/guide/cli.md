@@ -263,9 +263,9 @@ it had expired it stays expired. The pointer is a copy, so it keeps
 working if the old link is deleted, and `lonk show` on it reports the old
 slug as `points_to`.
 
-Failures: `no such link: <slug>`, `<slug>: this link does not allow
-pointers` or one of the limit refusals below (exit `1`); without the admin
-role the server refuses (exit `2`).
+Failures (exit `1`): `no such link: [slug]`,
+`[slug]: this link does not allow pointers`, or one of the limit refusals
+below. Without the admin role the server refuses (exit `2`).
 
 ### Limiting pointers
 
