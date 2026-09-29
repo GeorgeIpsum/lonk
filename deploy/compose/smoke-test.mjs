@@ -261,6 +261,44 @@ try {
   res = await api(otherKey, otherTok, 'DELETE', `/api/links/${pointer.id}`);
   check('the admin tidies the pointer away', res.status === 204, `status ${res.status}`);
 
+  // --- pointer limits -------------------------------------------------------
+  res = await api(key, token, 'POST', '/api/links', {
+    url: 'https://example.com/limited', pointable: true, max_live_pointers: 1, max_total_pointers: 2,
+  });
+  const limited = await res.json();
+  check('a link can limit its pointers',
+    res.status === 201 && limited.max_live_pointers === 1 && limited.max_total_pointers === 2,
+    JSON.stringify(limited));
+  res = await api(key, token, 'POST', '/api/links', { url: 'https://example.com/x', max_live_pointers: 1 });
+  check('a limit needs a pointable link', res.status === 400, `status ${res.status}`);
+  res = await api(key, token, 'POST', '/api/links', {
+    url: 'https://example.com/x', pointable: true, max_total_pointers: 65536,
+  });
+  check('a limit above 65535 is refused', res.status === 400, `status ${res.status}`);
+  const pointAt = (id) => api(otherKey, otherTok, 'POST', `/api/links/${id}/pointers`, {});
+  res = await pointAt(limited.id);
+  const firstPointer = await res.json();
+  check('the first pointer is made', res.status === 201, `status ${res.status}`);
+  res = await pointAt(firstPointer.id);
+  check('a second live pointer is refused, also via the first',
+    res.status === 409 && (await res.json()).error.includes('live pointers'), `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'DELETE', `/api/links/${firstPointer.id}`);
+  res = await pointAt(limited.id);
+  const secondPointer = await res.json();
+  check('deleting a pointer frees the live slot', res.status === 201, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'DELETE', `/api/links/${secondPointer.id}`);
+  res = await pointAt(limited.id);
+  check('the total limit is not freed by deleting',
+    res.status === 409 && (await res.json()).error === 'this link has reached its limit of pointers',
+    `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'GET', `/api/links/${limited.id}`);
+  const usage = (await res.json()).pointers;
+  check('an admin sees the counts', usage?.live === 0 && usage?.total === 2, JSON.stringify(usage));
+  res = await api(key, token, 'GET', `/api/links/${limited.id}`);
+  check('the owner does not', res.status === 200 && (await res.json()).pointers === undefined);
+  res = await api(key, token, 'DELETE', `/api/links/${limited.id}`);
+  check('the owner tidies the limited link away', res.status === 204, `status ${res.status}`);
+
   res = await api(key, token, 'DELETE', `/api/links/${tagged.id}`);
   check('the owner tidies the link away', res.status === 204, `status ${res.status}`);
 

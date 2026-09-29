@@ -65,6 +65,18 @@ lonk setup --pointable no         # none does, whatever the server defaults to
 lonk setup --pointable server     # leave it to the server (the default)
 ```
 
+**Default pointer limits**, for links the profile makes pointable:
+
+```bash
+lonk setup --max-live-pointers 1 --max-total-pointers 10
+lonk setup --max-total-pointers none      # no limit, whatever the server defaults to
+lonk setup --max-live-pointers server     # leave it to the server (the default)
+```
+
+They are sent only with a link that `--pointable`, a limit flag or the
+profile's `--pointable yes` makes pointable. With the profile on
+`--pointable server`, the server's own limit defaults apply.
+
 These defaults are your preferences, not the server's: they survive
 pointing the profile at a different server.
 
@@ -251,8 +263,33 @@ it had expired it stays expired. The pointer is a copy, so it keeps
 working if the old link is deleted, and `lonk show` on it reports the old
 slug as `points_to`.
 
-Failures: `no such link: <slug>` or `<slug>: this link does not allow
-pointers` (exit `1`); without the admin role the server refuses (exit `2`).
+Failures: `no such link: <slug>`, `<slug>: this link does not allow
+pointers` or one of the limit refusals below (exit `1`); without the admin
+role the server refuses (exit `2`).
+
+### Limiting pointers
+
+```bash
+lonk --max-live-pointers 1 https://example.com/a      # one live pointer at a time
+lonk --max-total-pointers 3 https://example.com/b     # three pointers, ever
+lonk --max-live-pointers 1 --max-total-pointers 3 https://example.com/c
+```
+
+Either flag makes the link pointable by itself. Values run from `1` to
+`65535`; `none` asks for no limit, overriding the profile's and the
+server's defaults. Like `--pointable`, the limits are fixed once the link
+exists.
+
+- `--max-live-pointers` counts pointers that still work. When one expires
+  or is deleted, another can be made.
+- `--max-total-pointers` counts every pointer ever made, so it bounds how
+  many times the link can be refreshed. Deleting a pointer does not give
+  the slot back.
+
+Both count pointers made from pointers too. At a limit, `lonk point`
+prints `<slug>: this link has reached its limit of live pointers` or
+`... its limit of pointers`. `lonk show` reports the limits, and for an
+admin how many are used: `"pointers": {"live": 1, "total": 2}`.
 
 ## Custom response headers (`-H`)
 

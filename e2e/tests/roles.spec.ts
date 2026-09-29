@@ -109,7 +109,8 @@ test('an admin sees everyone\'s links and their metadata', async ({ page, baseUR
     '--metadata',
     '{"order": 7, "note": "<img src=x onerror=alert(1)>"}',
     '--ref',
-    '--pointable',
+    '--max-live-pointers',
+    '1',
     'https://example.com/e2e/roles',
   ).trim();
   slug = short.split('/').pop()!;
@@ -127,8 +128,9 @@ test('an admin sees everyone\'s links and their metadata', async ({ page, baseUR
   await expect(mine.first().locator('.metadata img')).toHaveCount(0);
   await expect(mine.first().locator('.detail')).toContainText(`?lonk=${slug}`);
 
-  // The link allows pointers, so the admin can make one from here: a new
-  // short link to the same place.
+  // The link allows pointers, one live at a time, so the admin can make
+  // one from here: a new short link to the same place.
+  await expect(mine.first().locator('.detail')).toContainText('0 live of 1, 0 made (no limit)');
   await mine.first().getByRole('button', { name: 'Create pointer' }).click();
   const pointer = page.locator('#short');
   await expect(pointer).toContainText(baseURL!);
@@ -143,6 +145,10 @@ test('an admin sees everyone\'s links and their metadata', async ({ page, baseUR
   await newest.getByRole('button', { name: /Details/ }).click();
   await expect(newest.locator('.detail')).toContainText(`Pointer to${slug}`);
   await expect(newest.locator('.metadata')).toContainText('"order": 7');
+  // The one live pointer is this one: no more until it goes.
+  await expect(newest.locator('.detail')).toContainText('1 live of 1, 1 made (no limit)');
+  await expect(newest.locator('.detail')).toContainText('None until a live pointer expires');
+  await expect(newest.getByRole('button', { name: 'Create pointer' })).toHaveCount(0);
   await newest.getByRole('button', { name: /^Delete/ }).click();
   await expect(page.locator('#links li')).toHaveCount(1);
 

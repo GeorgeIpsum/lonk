@@ -309,7 +309,7 @@ realm with other applications does not hand their users link creation.
 | Role | The page shows |
 | --- | --- |
 | `lonk-user` | The form for creating links, and **Your links** with a delete button on each. |
-| `lonk-admin` | The same, plus: a **Details** button on each link that shows it in full, **including its metadata**, with a **Create pointer** button if the link allows pointers; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
+| `lonk-admin` | The same, plus: a **Details** button on each link that shows it in full, **including its metadata**, with a **Create pointer** button if the link allows pointers and how many of its [pointer limits](server.md#pointer-limits) are used; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
 | `lonk-reader` only | **Look up a link** and nothing else: no form and no list. A lookup shows the destination, dates, creator and `ref` parameter of any link that has not expired, and **not** its metadata. |
 
 The page asks the server who is signed in (`GET /api/whoami`, which
