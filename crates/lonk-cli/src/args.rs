@@ -64,6 +64,14 @@ pub struct Cli {
   /// Do not allow pointers, whatever the profile or the server defaults to
   #[arg(long = "no-pointable")]
   pub no_pointable: bool,
+  /// Allow pointers, but at most N of them live at once (1 to 65535);
+  /// "none" for no limit, whatever the profile or the server defaults to
+  #[arg(long, value_name = "N|none", conflicts_with = "no_pointable")]
+  pub max_live_pointers: Option<String>,
+  /// Allow pointers, but at most N of them ever, live or not (1 to 65535);
+  /// "none" for no limit
+  #[arg(long, value_name = "N|none", conflicts_with = "no_pointable")]
+  pub max_total_pointers: Option<String>,
 
   #[command(subcommand)]
   pub cmd: Option<Cmd>,
@@ -100,6 +108,14 @@ pub enum Cmd {
     /// server to leave it to the server's default
     #[arg(long, value_name = "yes|no|server")]
     pointable: Option<String>,
+    /// The most live pointers a pointable link made with this profile
+    /// allows: a number, none for no limit, or server to leave it to the
+    /// server's default
+    #[arg(long, value_name = "N|none|server")]
+    max_live_pointers: Option<String>,
+    /// Likewise for the most pointers ever made
+    #[arg(long, value_name = "N|none|server")]
+    max_total_pointers: Option<String>,
   },
   /// Check whether a short link's destination is alive
   Status {
@@ -324,6 +340,33 @@ mod tests {
     assert!(
       Cli::try_parse_from(["lonk", "--pointable", "--no-pointable", "https://a.example"]).is_err()
     );
+    let cli = Cli::try_parse_from([
+      "lonk",
+      "--max-live-pointers",
+      "2",
+      "--max-total-pointers=none",
+      "https://a.example",
+    ])
+    .unwrap();
+    assert_eq!(cli.max_live_pointers.as_deref(), Some("2"));
+    assert_eq!(cli.max_total_pointers.as_deref(), Some("none"));
+    assert!(Cli::try_parse_from([
+      "lonk",
+      "--no-pointable",
+      "--max-live-pointers",
+      "2",
+      "https://a.example"
+    ])
+    .is_err());
+    match Cli::try_parse_from(["lonk", "setup", "--max-total-pointers", "server"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Setup {
+        max_total_pointers, ..
+      }) => assert_eq!(max_total_pointers.as_deref(), Some("server")),
+      other => panic!("{other:?}"),
+    }
     match Cli::try_parse_from(["lonk", "setup", "--pointable", "yes"])
       .unwrap()
       .cmd
