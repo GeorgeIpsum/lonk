@@ -16,12 +16,14 @@ Today a pointable link can be pointed at any number of times;
 ## Decisions (asked and answered)
 
 1. Both limits exist, and a link can carry either, both or neither.
+2. The largest value either limit can take is 65535 (it fits an
+   unsigned 16-bit integer, `u16` in the server and CLI).
 
 ## Design
 
 - **The settings.** `POST /api/links` takes two optional fields,
   `max_live_pointers` and `max_total_pointers`. Each is:
-  - a whole number from 1 to 10000; or
+  - a whole number from 1 to 65535; or
   - `null`: no limit, stated explicitly; or
   - absent: the server's default applies
     (`LONK_MAX_LIVE_POINTERS_DEFAULT`, `LONK_MAX_TOTAL_POINTERS_DEFAULT`;
@@ -109,34 +111,35 @@ Today a pointable link can be pointed at any number of times;
 ## Cost of many pointers
 
 There are no chains. A pointer is a full copy of the row, and a pointer
-made from a pointer records the original's slug, not the pointer's. Ten
-thousand pointers "each pointing to the previous" are ten thousand
+made from a pointer records the original's slug, not the pointer's. Any
+number of pointers "each pointing to the previous" are that many
 ordinary rows that all name the same original.
 
 - **Following a link:** one primary-key lookup, the same for the first
-  pointer and the ten-thousandth. The redirect never reads `points_to`.
+  pointer and the last. The redirect never reads `points_to`.
 - **Making a pointer:** the live count walks the family's index entries,
-  at most 10000 of them, without touching the rows. That is well under a
-  millisecond, and it happens only on an admin's request. The total
+  at most 65535 of them, without touching the rows. That should be
+  around a millisecond or less (not measured), and it happens only on an admin's request. The total
   check is one row.
 - **Listing:** paged already; family size does not change a page's cost.
 - **Storage:** this is the real cost. Every pointer carries its own copy
   of the metadata and headers. At the default 16 KiB metadata cap, a
-  full family of 10000 is up to about 160 MB; at the 512 KiB ceiling it
-  is up to about 5 GB. Expired pointers keep their rows until deleted.
+  full family of 65535 is up to about 1 GiB; at the 512 KiB ceiling it
+  is up to about 32 GiB. Expired pointers keep their rows until deleted.
 
-So 10000 is safe for speed, and the bound that matters is disk. Sharing
+So 65535 is safe for speed, and the bound that matters is disk. Sharing
 one copy of the metadata across a family would remove that cost but
 would undo "the pointer survives the original's deletion" unless the
 shared copy is reference-counted; not proposed here.
 
 ## Decisions to confirm
 
-1. **A hard ceiling set by the server.** Not included. With one, an
-   operator could refuse `null` or large values, which is the only way
-   to bound the storage above. Without one, the operator sets only the
-   defaults.
-2. **The range.** 1 to 10000 for both limits.
+1. **Whether `null` (no limit) stays.** The design keeps it, and keeps
+   "no limit" as what links get when the server sets no default, so
+   links made before this feature and servers that do not configure it
+   behave as they do today. If 65535 is meant as a ceiling on every
+   family, `null` goes away, absent means 65535, and existing pointable
+   links get 65535 for both limits in the migration.
 
 ## Security notes
 
