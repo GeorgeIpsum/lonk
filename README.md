@@ -19,39 +19,41 @@ set `LONK_DB` to override the path.
 
 ### API
 
-| Endpoint            | Description                                               |
-| ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs). Optional members: `slug`, `expires_in`, `metadata`, `ref`, `pointable`, `max_live_pointers`, `max_total_pointers` (see below) |
-| `POST /api/links/bulk` | `{"links": [<as above>, …]}` → `200` with one result per link: the created link, or `{status, error}` |
-| `POST /api/valid`   | `{"url": "…"}` → `200` with `{valid: true}` or `{valid: false, error}` |
-| `GET /<id>`         | `303` redirect to the original URL, carrying the link's custom response headers |
-| `GET /<id>/qr`      | SVG QR code for the short link                             |
-| `GET /<id>/status`  | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
+Authentication is off by default, and then every route below is open to
+anyone who can reach the server. **With [authentication](#authentication)
+on, creating a link needs an access token**, as does everything else in
+the "with auth on" column that is not marked public:
 
-With [authentication](#authentication) on, `POST /api/links` and
-`GET /<id>/status` need an access token (`401` without one; the status
-check is for the link's owner or an admin). Following a link, its QR code
-and `POST /api/valid` stay public. These routes are added, all needing a
-token:
+| Endpoint            | With auth on | Description                               |
+| ------------------- | ------------ | ----------------------------------------- |
+| `POST /api/links`   | token (user or admin) | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs). Optional members: `slug`, `expires_in`, `metadata`, `ref`, `pointable`, `max_live_pointers`, `max_total_pointers` (see below). `401` without a token |
+| `POST /api/links/bulk` | token (user or admin) | `{"links": [<as above>, …]}` → `200` with one result per link: the created link, or `{status, error}` |
+| `POST /api/valid`   | public       | `{"url": "…"}` → `200` with `{valid: true}` or `{valid: false, error}` |
+| `GET /api/features` | public       | `{auth, custom_slugs}`: whether auth is on, and whether anyone may choose slugs |
+| `GET /<id>`         | public       | `303` redirect to the original URL, carrying the link's custom response headers |
+| `GET /<id>/qr`      | public       | SVG QR code for the short link             |
+| `GET /<id>/status`  | token (owner or admin) | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
+| `GET /api/links`    | token (user or admin) | Your own links, newest first; `?all=true` for an admin |
+| `GET /api/links/<id>` | token (owner, admin or reader) | One link with its metadata |
+| `DELETE /api/links/<id>` | token (owner or admin) | Delete a link               |
+| `POST /api/links/<id>/disable`, `/enable` | token (owner or admin) | Switch a link off without deleting it, and back on |
+| `GET /api/audit`    | token (admin) | Who created, deleted, disabled and enabled what |
+| `POST /api/links/<id>/pointers` | token (admin) | A new link that takes over from a pointable one |
+| `GET /api/whoami`   | token (any lonk role) | The caller's subject, client and lonk roles |
 
-| Endpoint            | Description                                               |
-| ------------------- | --------------------------------------------------------- |
-| `GET /api/links`    | Your own links, newest first; `?all=true` for an admin     |
-| `GET /api/links/<id>` | One link with its metadata, for its owner, an admin or a read-only client |
-| `DELETE /api/links/<id>` | Delete a link you own (any link, for an admin)        |
-| `POST /api/links/<id>/disable`, `/enable` | Switch a link you own off without deleting it, and back on |
-| `GET /api/audit` | Admin only: who created, deleted, disabled and enabled what |
-| `POST /api/links/<id>/pointers` | Admin only: a new link that takes over from a pointable one |
-| `GET /api/whoami`   | The caller's subject, client and lonk roles                |
+The last seven exist only with authentication on; with it off they answer
+`404`.
 
 The [API reference](docs/guide/server.md) has every request, response and
 status code.
 
 ### Authentication
 
-Off by default, which suits localhost. Before exposing `lonkd`, set
-`LONK_OIDC_ISSUER` (and `LONK_PUBLIC_URL`) to require OAuth access tokens
-for creating links. Tokens must be bound to a key held by the client
+Off by default, which suits localhost: anyone who can reach the server
+can create links. Before exposing `lonkd`, set `LONK_OIDC_ISSUER` (and
+`LONK_PUBLIC_URL`). From then on `POST /api/links` refuses any request
+without a valid OAuth access token (`401`), and one whose token carries no
+lonk role (`403`). Tokens must be bound to a key held by the client
 (DPoP), so a leaked token cannot be reused and a client is revoked at the
 issuer without redeploying anything. Links record their creator, and
 `GET /api/links` / `DELETE /api/links/<id>` let callers manage their own.

@@ -11,9 +11,11 @@ from a single Rust binary with a SQLite database.
 
 Beyond plain short links, all optional:
 
-- **[Authentication](auth.md):** OAuth access tokens bound to the client
-  (DPoP or a TLS client certificate), issued by Keycloak or another
-  provider. Links record who made them, and three roles (user, admin,
+- **[Authentication](auth.md):** off by default, so anyone who can reach
+  the server can create links. Turned on, creating and managing links
+  needs an OAuth access token bound to the client (DPoP or a TLS client
+  certificate), issued by Keycloak or another provider; following a link
+  stays public. Links record who made them, and three roles (user, admin,
   read-only) decide who can do what.
 - **[Expiry](server.md#expiry):** a link can stop working after a set
   time, with a default per CLI profile.
