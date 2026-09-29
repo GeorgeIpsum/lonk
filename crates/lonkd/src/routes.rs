@@ -8,11 +8,12 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, Db, Extras, ListFilter, Owner};
+use crate::db::{gen_slug, Db, Extras, ListFilter, Owner, Pointed};
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
 use lonk_core::types::{
-  CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp, Whoami,
+  CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, PointerLimit, StatusResp,
+  ValidResp, Whoami,
 };
 use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
@@ -160,11 +161,26 @@ pub fn create_link(
       ));
     }
   }
+  let pointable = body.pointable.unwrap_or(settings.pointable_default);
+  let max_live_pointers = pointer_limit(
+    "max_live_pointers",
+    body.max_live_pointers,
+    settings.max_live_pointers_default,
+    pointable,
+  )?;
+  let max_total_pointers = pointer_limit(
+    "max_total_pointers",
+    body.max_total_pointers,
+    settings.max_total_pointers_default,
+    pointable,
+  )?;
   let extras = Extras {
     expires_at,
     metadata: metadata_json.as_deref(),
     ref_param: ref_param.as_deref(),
-    pointable: body.pointable.unwrap_or(settings.pointable_default),
+    pointable,
+    max_live_pointers,
+    max_total_pointers,
   };
   // The slug is drawn before, and independently of, anything in the request.
   for _ in 0..8 {
@@ -178,6 +194,8 @@ pub fn create_link(
           .as_deref()
           .and_then(|json| serde_json::from_str(json).ok()),
         pointable: extras.pointable,
+        max_live_pointers,
+        max_total_pointers,
         ref_param,
         points_to: None,
         expires_at: expires_at.map(lonk_core::expiry::format_utc),
@@ -194,6 +212,29 @@ pub fn create_link(
     Status::InternalServerError,
     "could not allocate a unique id",
   ))
+}
+
+/// The limit a new link stores: what the request says, else the server's
+/// default. A link that does not allow pointers stores none, and a request
+/// that gives it a number is refused instead of quietly ignored.
+fn pointer_limit(
+  field: &str,
+  asked: Option<PointerLimit>,
+  default: Option<u16>,
+  pointable: bool,
+) -> Result<Option<u16>, ApiError> {
+  match asked {
+    Some(PointerLimit::Max(_)) if !pointable => Err(api_error(
+      Status::BadRequest,
+      &format!("{field} is only for a link that allows pointers (\"pointable\": true)"),
+    )),
+    Some(PointerLimit::Max(n)) => lonk_core::types::validate_pointer_limit(field, n)
+      .map(Some)
+      .map_err(|e| api_error(Status::BadRequest, &e)),
+    Some(PointerLimit::Unlimited) => Ok(None),
+    None if pointable => Ok(default),
+    None => Ok(None),
+  }
 }
 
 /// A single path segment that looks like a link id (never contains `.`),
@@ -408,6 +449,12 @@ pub fn get_link(
     || (who.can_manage() && detail.link.owner_sub.as_deref() == Some(who.sub.as_str()));
   // To a reader an expired link is gone, as it is to the public.
   if manages || (who.is_reader() && !detail.link.expired) {
+    let mut detail = detail;
+    // How much of a link's limits is used says something about links that
+    // are not the owner's, so only an admin is told.
+    if who.is_admin() && detail.link.pointable {
+      detail.pointers = db.pointer_counts(id).map_err(db_error)?;
+    }
     Ok(NoStore(Json(detail)))
   } else {
     Err(not_found())
@@ -446,27 +493,25 @@ pub fn create_pointer(
     }
     None => None,
   };
-  match db.get_detail(id).map_err(db_error)? {
-    None => return Err(not_found()),
-    Some(target) if !target.link.pointable => {
-      return Err(api_error(
-        Status::Conflict,
-        "this link does not allow pointers",
-      ))
-    }
-    Some(_) => {}
-  }
   let owner = Owner {
     sub: &who.sub,
     client: &who.client_id,
   };
   for _ in 0..8 {
     let new_id = gen_slug(7);
-    if !db
+    let refusal = match db
       .insert_pointer(&new_id, id, owner, expires_at)
       .map_err(db_error)?
     {
-      continue;
+      Pointed::Made => None,
+      Pointed::IdTaken => continue,
+      Pointed::Missing => return Err(not_found()),
+      Pointed::NotPointable => Some("this link does not allow pointers"),
+      Pointed::TotalLimit => Some("this link has reached its limit of pointers"),
+      Pointed::LiveLimit => Some("this link has reached its limit of live pointers"),
+    };
+    if let Some(why) = refusal {
+      return Err(api_error(Status::Conflict, why));
     }
     let Some(made) = db.get_detail(&new_id).map_err(db_error)? else {
       break;
@@ -482,6 +527,8 @@ pub fn create_pointer(
       ref_param: made.link.ref_param,
       pointable: made.link.pointable,
       points_to: made.link.points_to,
+      max_live_pointers: made.link.max_live_pointers,
+      max_total_pointers: made.link.max_total_pointers,
     };
     return Ok(status::Created::new(resp.short_url.clone()).body(Json(resp)));
   }

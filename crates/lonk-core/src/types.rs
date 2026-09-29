@@ -1,6 +1,41 @@
 use crate::metadata::RefSetting;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+
+/// The largest value either pointer limit can take.
+pub const MAX_POINTER_LIMIT: u16 = u16::MAX;
+
+/// A pointer limit as a request states it: a number, or JSON `null` for
+/// "no limit". (Leaving the field out is a third thing: the server's
+/// default.) The number is checked by `validate_pointer_limit`, not here,
+/// so that an out-of-range value gets a message that says so.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+#[serde(untagged)]
+pub enum PointerLimit {
+  Max(i64),
+  Unlimited,
+}
+
+/// A limit from 1 to `MAX_POINTER_LIMIT`.
+pub fn validate_pointer_limit(field: &str, n: i64) -> Result<u16, String> {
+  match u16::try_from(n) {
+    Ok(n) if n >= 1 => Ok(n),
+    _ => Err(format!(
+      "{field} must be a whole number from 1 to {MAX_POINTER_LIMIT}, or null for no limit \
+       (got {n})"
+    )),
+  }
+}
+
+// Keeps an explicit `null` apart from an absent field: `Option` alone
+// would read both as `None`.
+fn present<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+  D: Deserializer<'de>,
+  T: Deserialize<'de>,
+{
+  T::deserialize(de).map(Some)
+}
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct CreateLinkReq {
@@ -20,6 +55,22 @@ pub struct CreateLinkReq {
   /// server's default. Fixed at creation.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pointable: Option<bool>,
+  /// The most pointers to this link that may be live at once. `null`: no
+  /// limit. Absent: the server's default. Fixed at creation.
+  #[serde(
+    default,
+    deserialize_with = "present",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub max_live_pointers: Option<PointerLimit>,
+  /// The most pointers to this link that may ever be made, live or not.
+  /// `null`: no limit. Absent: the server's default. Fixed at creation.
+  #[serde(
+    default,
+    deserialize_with = "present",
+    skip_serializing_if = "Option::is_none"
+  )]
+  pub max_total_pointers: Option<PointerLimit>,
 }
 
 /// Body of `POST /api/links/<id>/pointers`.
@@ -57,6 +108,14 @@ pub struct LinkResp {
   /// admin. The original may since have expired or been deleted.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub points_to: Option<String>,
+  /// The most pointers to this link's original that may be live at once.
+  /// Absent: no limit.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_live_pointers: Option<u16>,
+  /// The most pointers to this link's original that may ever be made.
+  /// Absent: no limit.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_total_pointers: Option<u16>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -108,6 +167,14 @@ pub struct LinkSummary {
   /// admin. The original may since have expired or been deleted.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub points_to: Option<String>,
+  /// The most pointers to this link's original that may be live at once.
+  /// Absent: no limit.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_live_pointers: Option<u16>,
+  /// The most pointers to this link's original that may ever be made.
+  /// Absent: no limit.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_total_pointers: Option<u16>,
 }
 
 /// `GET /api/whoami`: the caller as the server sees them.
@@ -126,6 +193,19 @@ pub struct LinkDetail {
   pub link: LinkSummary,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub metadata: Option<Value>,
+  /// How many pointers the link's original has. Sent to admins only, and
+  /// only for a link that allows pointers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pointers: Option<PointerCounts>,
+}
+
+/// Pointers to one original, counting pointers made from its pointers.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub struct PointerCounts {
+  /// Existing and not expired.
+  pub live: u64,
+  /// Ever made, including expired and deleted ones.
+  pub total: u64,
 }
 
 #[cfg(test)]
@@ -146,6 +226,8 @@ mod tests {
       ref_param: None,
       pointable: false,
       points_to: None,
+      max_live_pointers: None,
+      max_total_pointers: None,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));
@@ -185,6 +267,46 @@ mod tests {
   }
 
   #[test]
+  fn a_pointer_limit_is_a_number_null_or_absent() {
+    let req = |json: &str| serde_json::from_str::<CreateLinkReq>(json).unwrap();
+    let absent = req(r#"{"url":"https://e.com/x"}"#);
+    assert_eq!(absent.max_live_pointers, None);
+    assert_eq!(absent.max_total_pointers, None);
+    let set = req(r#"{"url":"https://e.com/x","max_live_pointers":3,"max_total_pointers":null}"#);
+    assert_eq!(set.max_live_pointers, Some(PointerLimit::Max(3)));
+    assert_eq!(set.max_total_pointers, Some(PointerLimit::Unlimited));
+    // All three states survive a round trip.
+    let json = serde_json::to_string(&set).unwrap();
+    assert!(json.contains(r#""max_total_pointers":null"#), "{json}");
+    assert_eq!(req(&json), set);
+    assert!(!serde_json::to_string(&absent).unwrap().contains("pointers"));
+    // Not a whole number: refused as malformed.
+    for bad in ["1.5", "\"3\"", "true"] {
+      let json = format!(r#"{{"url":"https://e.com/x","max_live_pointers":{bad}}}"#);
+      assert!(
+        serde_json::from_str::<CreateLinkReq>(&json).is_err(),
+        "{bad}"
+      );
+    }
+  }
+
+  #[test]
+  fn pointer_limits_run_from_1_to_65535() {
+    assert_eq!(validate_pointer_limit("max_live_pointers", 1), Ok(1));
+    assert_eq!(
+      validate_pointer_limit("max_live_pointers", 65535),
+      Ok(65535)
+    );
+    for bad in [0, -1, 65536, i64::MAX] {
+      let e = validate_pointer_limit("max_live_pointers", bad).unwrap_err();
+      assert!(
+        e.contains("max_live_pointers") && e.contains("65535"),
+        "{e}"
+      );
+    }
+  }
+
+  #[test]
   fn valid_resp_omits_error_key_when_none() {
     let json = serde_json::to_string(&ValidResp {
       valid: true,
@@ -207,6 +329,8 @@ mod tests {
       ref_param: Some("lonk".into()),
       pointable: true,
       points_to: Some("Zz9yXw8".into()),
+      max_live_pointers: Some(2),
+      max_total_pointers: Some(65535),
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert_eq!(serde_json::from_str::<LinkResp>(&json).unwrap(), resp);
@@ -232,6 +356,8 @@ mod tests {
       metadata: None,
       ref_param: None,
       pointable: None,
+      max_live_pointers: None,
+      max_total_pointers: None,
     };
     assert!(!serde_json::to_string(&never)
       .unwrap()

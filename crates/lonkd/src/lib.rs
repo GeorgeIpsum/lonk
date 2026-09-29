@@ -15,6 +15,10 @@ pub struct Settings {
   pub ref_param: String,
   /// Whether a link created without saying so allows pointers.
   pub pointable_default: bool,
+  /// Limits for a pointable link created without stating them: the most
+  /// pointers live at once, and the most ever made. `None` is no limit.
+  pub max_live_pointers_default: Option<u16>,
+  pub max_total_pointers_default: Option<u16>,
 }
 
 impl Default for Settings {
@@ -23,6 +27,8 @@ impl Default for Settings {
       metadata_max_bytes: lonk_core::metadata::DEFAULT_MAX_METADATA_BYTES,
       ref_param: lonk_core::metadata::DEFAULT_REF_PARAM.to_string(),
       pointable_default: false,
+      max_live_pointers_default: None,
+      max_total_pointers_default: None,
     }
   }
 }
@@ -60,7 +66,26 @@ impl Settings {
         }
       };
     }
+    settings.max_live_pointers_default = limit_default(&get, "LONK_MAX_LIVE_POINTERS_DEFAULT")?;
+    settings.max_total_pointers_default = limit_default(&get, "LONK_MAX_TOTAL_POINTERS_DEFAULT")?;
     Ok(settings)
+  }
+}
+
+/// A default pointer limit. Unset or empty: no limit.
+fn limit_default(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Option<u16>, String> {
+  let Some(raw) = get(name) else {
+    return Ok(None);
+  };
+  if raw.trim().is_empty() {
+    return Ok(None);
+  }
+  match raw.trim().parse::<u16>() {
+    Ok(n) if n >= 1 => Ok(Some(n)),
+    _ => Err(format!(
+      "{name} must be a whole number from 1 to {} (got {raw:?})",
+      lonk_core::types::MAX_POINTER_LIMIT
+    )),
   }
 }
 
@@ -159,6 +184,25 @@ mod tests {
     assert!(from(&[("LONK_REF_PARAM", "a b")]).is_err());
     assert!(from(&[("LONK_REF_PARAM", "")]).is_err());
     assert!(from(&[("LONK_POINTABLE_DEFAULT", "maybe")]).is_err());
+    for bad in ["0", "65536", "-1", "2.5", "none"] {
+      for name in [
+        "LONK_MAX_LIVE_POINTERS_DEFAULT",
+        "LONK_MAX_TOTAL_POINTERS_DEFAULT",
+      ] {
+        let e = from(Box::leak(Box::new([(name, bad)]))).unwrap_err();
+        assert!(e.contains(name) && e.contains("65535"), "{e}");
+      }
+    }
+    let limits = from(&[
+      ("LONK_MAX_LIVE_POINTERS_DEFAULT", "3"),
+      ("LONK_MAX_TOTAL_POINTERS_DEFAULT", "65535"),
+    ])
+    .unwrap();
+    assert_eq!(limits.max_live_pointers_default, Some(3));
+    assert_eq!(limits.max_total_pointers_default, Some(65535));
+    // Empty is unset, which is how Compose passes a variable left blank.
+    let blank = from(&[("LONK_MAX_LIVE_POINTERS_DEFAULT", " ")]).unwrap();
+    assert_eq!(blank.max_live_pointers_default, None);
     assert!(!Settings::default().pointable_default);
     assert!(
       from(&[("LONK_POINTABLE_DEFAULT", "true")])
