@@ -1,8 +1,11 @@
 # lonk
 
-Self-hosted link shortener with REST API, QR code generation, and CLI.
+Self-hosted link shortener with a REST API, QR codes, a CLI and a web UI,
+in one Rust binary with a SQLite database. Optional extras: OAuth
+authentication with link ownership, expiring links, per-link metadata for
+consuming services, and admin-made pointers that refresh an expired link.
 
-**[Full guide](https://georgeipsum.github.io/lonk/)** — API reference, CLI, custom headers, deployment.
+**[Full guide](https://georgeipsum.github.io/lonk/)** — API reference, CLI, authentication, custom headers, deployment.
 
 ## Server (`lonkd`)
 
@@ -18,11 +21,24 @@ set `LONK_DB` to override the path.
 
 | Endpoint            | Description                                               |
 | ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs) |
+| `POST /api/links`   | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs). Optional members: `expires_in`, `metadata`, `ref`, `pointable`, `max_live_pointers`, `max_total_pointers` (see below) |
 | `POST /api/valid`   | `{"url": "…"}` → `200` with `{valid: true}` or `{valid: false, error}` |
 | `GET /<id>`         | `303` redirect to the original URL, carrying the link's custom response headers |
 | `GET /<id>/qr`      | SVG QR code for the short link                             |
 | `GET /<id>/status`  | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
+
+With [authentication](#authentication) on, these are added:
+
+| Endpoint            | Description                                               |
+| ------------------- | --------------------------------------------------------- |
+| `GET /api/links`    | Your own links, newest first; `?all=true` for an admin     |
+| `GET /api/links/<id>` | One link with its metadata, for its owner, an admin or a read-only client |
+| `DELETE /api/links/<id>` | Delete a link you own (any link, for an admin)        |
+| `POST /api/links/<id>/pointers` | Admin only: a new link that takes over from a pointable one |
+| `GET /api/whoami`   | The caller's subject, client and lonk roles                |
+
+The [API reference](docs/guide/server.md) has every request, response and
+status code.
 
 ### Authentication
 
@@ -56,7 +72,48 @@ People sign in through a browser: the web UI shows **Sign in** and lists
 your own links, and plain `lonk login` gives you a page and a code to
 confirm. `deploy/compose/add-user.sh <name>` creates an account.
 
+Three roles decide what a caller can do, and what the web UI shows them:
+
+| Role | Can |
+| --- | --- |
+| `lonk-user` | create links, and list, look up and delete their own |
+| `lonk-admin` | the same for everyone's links, read any link's metadata, create pointers |
+| `lonk-reader` | look up any live link and its metadata, and nothing else |
+
 See the [authentication guide](docs/guide/auth.md).
+
+### Expiring links
+
+`"expires_in": <seconds>` on create gives a link a lifetime. Once past it
+the link answers `404` like an unknown one; its owner still sees it
+listed as expired and can delete it. Without `expires_in` a link never
+expires.
+
+### Metadata and `ref`
+
+A link can carry a JSON object (`"metadata": {...}`) for services that
+consume short links. It is set at creation, never changed, and returned
+only by `GET /api/links/<id>`: the redirect, the QR code and the list
+never include it. It needs authentication on; a read-only client
+(`lonk-reader`) is the intended consumer.
+
+`"ref": true` makes the redirect add the link's slug to the destination
+(`?lonk=<slug>`, or a name of your choice), so the destination can tell
+which link was used and look its metadata up. A visitor can edit that
+parameter, so treat it as a hint, not proof.
+
+### Pointers
+
+An admin can create a **pointer**: a new short link carrying the same
+destination, headers, `ref` setting and metadata as an existing one, with
+its own expiry. It is how an expired link gets a working successor; the
+old short URL stays dead.
+
+- Only links created with `"pointable": true` can be pointed at. The
+  choice is fixed at creation and off by default.
+- `max_live_pointers` and `max_total_pointers` (1 to 65535) bound how many
+  pointers a link may have at once, and ever.
+- A pointer is a copy, so it keeps working if the original is deleted.
 
 ### Custom response headers
 
@@ -94,6 +151,22 @@ lonk status Ab3dEf9                        # or: lonk status https://s.example.c
                                            # exit 0 alive · 1 dead/unknown · 2 server unreachable
 ```
 
+Options for the links you create (the last four need a server with
+authentication on, and a login):
+
+```bash
+lonk --expires 30d https://example.com/a                 # stops working after 30 days
+lonk --metadata '{"order": 1042}' https://example.com/a  # or --metadata @file.json
+lonk --ref https://example.com/a                         # destination gets ?lonk=<slug>
+lonk --pointable --max-total-pointers 3 https://example.com/a
+lonk show Ab3dEf9                          # one link in full, with its metadata
+lonk point Ab3dEf9 --expires 30d           # admin: a new link that takes over from it
+```
+
+`lonk setup` stores per-profile defaults for these (`--expires`, `--ref`,
+`--pointable`, `--max-live-pointers`, `--max-total-pointers`), so a
+profile can make every link expire or allow pointers without the flag.
+
 Profiles let you target several servers:
 
 ```bash
@@ -107,8 +180,9 @@ errors, exit 2 for network/server errors).
 
 ## Development
 
-The workspace has three crates: `crates/lonk-core` (validation + wire
-types), `crates/lonkd` (the server), `crates/lonk-cli` (the `lonk`
+The workspace has four crates: `crates/lonk-core` (validation + wire
+types), `crates/lonkd` (the server), `crates/lonkd-auth` (access-token
+and DPoP verification for the server), `crates/lonk-cli` (the `lonk`
 binary — install with `cargo install --path crates/lonk-cli`).
 
 ```bash
@@ -151,7 +225,9 @@ npm -w web run dev             # UI on :5173, /api and short links proxied
 
 To serve a **bespoke UI without rebuilding anything**, point `LONK_WEB_DIR`
 at any directory with an `index.html`; `lonk-client` gives you typed API
-calls (`createClient().createLink({ url })`, `validateUrl`, `linkStatus`).
+calls (`createClient().createLink({ url })`, `validateUrl`, `linkStatus`,
+and with authentication on `listLinks`, `getLink`, `deleteLink`,
+`createPointer`, `whoami`).
 
 ## Roadmap
 

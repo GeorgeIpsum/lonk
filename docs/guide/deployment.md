@@ -85,8 +85,8 @@ The rest of this section describes what is exposed while authentication is
 off.
 
 Both deploy files show `ROCKET_ADDRESS=0.0.0.0` as a commented-out
-option. Before uncommenting it, know what you're exposing: `GET
-/<id>/status` makes `lonkd` issue a live HEAD/GET request to whatever URL
+option. Before uncommenting it, know what you're exposing:
+`GET /<id>/status` makes `lonkd` issue a live HEAD/GET request to whatever URL
 is stored on a link and report back whether it answered (see [Running the
 server](server.md) for the full probe behavior). Anyone who can reach
 `lonkd` can use this as a probe oracle — asking your server "is this host
@@ -96,6 +96,16 @@ the first place (creating a link and then checking its `/status` gets you
 the same information), but it's a meaningfully different exposure once
 `lonkd` is reachable from outside localhost — anyone on the network can
 probe every link that's ever been created, not just their own.
+
+## Upgrading
+
+`lonkd` upgrades its database in place when it starts: a newer binary
+adds the columns and tables it needs and leaves existing links as they
+are (no owner, no expiry, no metadata, not pointable). The change is one
+way: an older binary run against an upgraded database knows nothing of
+the newer features, so it would, for example, go on redirecting links
+that have expired. Take a [backup](#backups) before upgrading, and
+restore it if you need to go back.
 
 ## Backups
 
