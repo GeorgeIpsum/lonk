@@ -39,6 +39,8 @@ jobs:
       # lonkd embeds web/dist at compile time, so the web UI is built first.
       - run: npm ci
       - run: npm run build
+      # The lonk CLI's live tests start the lonkd binary from the target directory.
+      - run: cargo build --locked -p lonkd --bin lonkd
       - run: cargo test --workspace --locked
 
   web:
