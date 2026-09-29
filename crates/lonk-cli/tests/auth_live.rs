@@ -31,12 +31,22 @@ impl Drop for ServerGuard {
 }
 
 fn lonkd_bin() -> std::path::PathBuf {
-  let mut dir = std::env::current_exe().expect("test exe path");
-  dir.pop(); // deps/
-  dir.pop(); // debug/
-  let bin = dir.join(format!("lonkd{}", std::env::consts::EXE_SUFFIX));
-  assert!(bin.exists(), "lonkd binary not found at {}", bin.display());
-  bin
+  // The workspace's binaries are in the profile directory (target/debug/).
+  // Where the test executable sits below it depends on the cargo version,
+  // so walk up from it until lonkd turns up.
+  let exe = std::env::current_exe().expect("test exe path");
+  let name = format!("lonkd{}", std::env::consts::EXE_SUFFIX);
+  exe
+    .ancestors()
+    .skip(1)
+    .map(|dir| dir.join(&name))
+    .find(|bin| bin.is_file())
+    .unwrap_or_else(|| {
+      panic!(
+        "no lonkd binary above {} - run: cargo test --workspace (or cargo build -p lonkd)",
+        exe.display()
+      )
+    })
 }
 
 fn start_lonkd(dbdir: &std::path::Path, port: u16, issuer: Option<&str>) -> ServerGuard {
