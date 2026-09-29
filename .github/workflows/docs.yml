@@ -31,10 +31,25 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/configure-pages@v6.0.0
-      - uses: actions/jekyll-build-pages@v1.0.13
-        with:
-          source: ./docs/guide
-          destination: ./_site
+      # What actions/jekyll-build-pages@v1.0.13 runs, with its image pinned by
+      # digest: the action itself refers to the image by a tag.
+      - name: Build with Jekyll
+        env:
+          JEKYLL_IMAGE: ghcr.io/actions/jekyll-build-pages@sha256:6791ebfd912185ed59bfb5fb102664fa872496b79f87ff8b9cfba292a7345041
+          INPUT_SOURCE: ./docs/guide
+          INPUT_DESTINATION: ./_site
+          INPUT_VERBOSE: "true"
+          INPUT_FUTURE: "false"
+          INPUT_BUILD_REVISION: ${{ github.sha }}
+          INPUT_TOKEN: ${{ github.token }}
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/github/workspace \
+            -e GITHUB_WORKSPACE=/github/workspace \
+            -e GITHUB_REPOSITORY -e GITHUB_API_URL \
+            -e INPUT_SOURCE -e INPUT_DESTINATION -e INPUT_VERBOSE -e INPUT_FUTURE \
+            -e INPUT_BUILD_REVISION -e INPUT_TOKEN \
+            "$JEKYLL_IMAGE"
       - uses: actions/upload-pages-artifact@v5.0.1
       - id: deployment
         uses: actions/deploy-pages@v5.0.1
