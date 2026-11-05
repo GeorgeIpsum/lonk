@@ -299,6 +299,21 @@ try {
   res = await api(key, token, 'DELETE', `/api/links/${limited.id}`);
   check('the owner tidies the limited link away', res.status === 204, `status ${res.status}`);
 
+  // Custom slugs: by default an admin's to choose.
+  const chosen = `smoke-${Date.now()}`;
+  res = await api(key, token, 'POST', '/api/links', { url: 'https://example.com/slug', slug: chosen });
+  check('a user cannot choose a slug by default', res.status === 403, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'POST', '/api/links', { url: 'https://example.com/slug', slug: chosen });
+  check('an admin can', res.status === 201 && (await res.json()).id === chosen, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'POST', '/api/links', { url: 'https://example.com/slug', slug: chosen });
+  check('a taken slug is refused', res.status === 409, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'POST', '/api/links', { url: 'https://example.com/slug', slug: 'api' });
+  check('a reserved slug is refused', res.status === 400, `status ${res.status}`);
+  res = await fetch(`${LONK}/${chosen}`, { redirect: 'manual' });
+  check('the chosen slug redirects', res.status === 303, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'DELETE', `/api/links/${chosen}`);
+  check('the admin tidies it away', res.status === 204, `status ${res.status}`);
+
   // Visit counts: only following the link counts, and only its owner and admins see them.
   res = await api(key, token, 'GET', `/api/links/${tagged.id}`);
   const visitsBefore = (await res.json()).visits?.count;

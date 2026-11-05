@@ -50,9 +50,16 @@ fn run(cli: Cli) -> i32 {
         profile,
       )
     }
-    Some(Cmd::Point { target, expires }) => {
-      run_point(target, expires.as_deref(), cli.profile.as_deref())
-    }
+    Some(Cmd::Point {
+      target,
+      expires,
+      slug,
+    }) => run_point(
+      target,
+      expires.as_deref(),
+      slug.as_deref(),
+      cli.profile.as_deref(),
+    ),
     Some(Cmd::Show { target }) => run_show(target, cli.profile.as_deref()),
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
     Some(Cmd::Keygen { force }) => run_keygen(profile_name(&cli), *force),
@@ -424,6 +431,17 @@ fn run_shorten(cli: &Cli) -> i32 {
     }
   };
 
+  if let Some(slug) = &cli.slug {
+    if cli.urls.len() != 1 {
+      eprintln!("--slug names one link: give exactly one URL");
+      return EXIT_USAGE;
+    }
+    if let Err(e) = lonk_core::validate_slug(slug) {
+      eprintln!("--slug: {e}");
+      return EXIT_USAGE;
+    }
+  }
+
   // 2. local validation, fail fast before any network traffic
   for url in &cli.urls {
     if let Err(e) = lonk_core::validate_url(url) {
@@ -546,6 +564,7 @@ fn run_shorten(cli: &Cli) -> i32 {
     }
   };
   let extras = LinkExtras {
+    slug: cli.slug.clone(),
     expires_in,
     metadata,
     ref_param,
@@ -817,6 +836,8 @@ fn profile_entry(profile: &str) -> Option<config::Profile> {
 
 /// The optional parts of the links one invocation creates.
 struct LinkExtras {
+  /// `None` leaves the server to generate one.
+  slug: Option<String>,
   expires_in: Option<u64>,
   metadata: Option<serde_json::Value>,
   ref_param: Option<RefSetting>,
@@ -837,6 +858,7 @@ fn shorten_one(
   let expires_in = extras.expires_in;
   let body = serde_json::to_value(lonk_core::types::CreateLinkReq {
     url: url.to_string(),
+    slug: extras.slug.clone(),
     headers: headers.to_vec(),
     expires_in,
     metadata: extras.metadata.clone(),
@@ -846,12 +868,21 @@ fn shorten_one(
     max_total_pointers: extras.max_total_pointers,
   })
   .map_err(|e| (EXIT_USAGE, e.to_string()))?;
-  let resp =
-    call(target, "POST", "/api/links", Some(&body)).map_err(|e| (EXIT_NETWORK, e.message()))?;
+  let resp = call(target, "POST", "/api/links", Some(&body)).map_err(|e| match e {
+    // The server's answer to the slug asked for: not allowed, or taken.
+    CallError::Status(403 | 409, msg) if extras.slug.is_some() => (EXIT_USAGE, msg),
+    e => (EXIT_NETWORK, e.message()),
+  })?;
   let body: lonk_core::types::LinkResp = resp
     .into_json()
     .map_err(|e| (EXIT_NETWORK, format!("bad response: {e}")))?;
   let short = format!("{}{}", target.base, body.short_url);
+  if extras.slug.as_ref().is_some_and(|asked| *asked != body.id) {
+    return Err((
+      EXIT_NETWORK,
+      format!("the server is too old to let you choose a slug; it made {short} instead"),
+    ));
+  }
   // A server from before link expiry ignores the request for one. Saying
   // nothing would leave a permanent link the user believes is temporary.
   if expires_in.is_some() && body.expires_at.is_none() {
@@ -896,7 +927,12 @@ fn shorten_one(
   Ok(short)
 }
 
-fn run_point(target: &str, expires: Option<&str>, profile: Option<&str>) -> i32 {
+fn run_point(
+  target: &str,
+  expires: Option<&str>,
+  new_slug: Option<&str>,
+  profile: Option<&str>,
+) -> i32 {
   let slug = match extract_slug(target) {
     Ok(slug) => slug,
     Err(e) => {
@@ -904,6 +940,10 @@ fn run_point(target: &str, expires: Option<&str>, profile: Option<&str>) -> i32 
       return EXIT_USAGE;
     }
   };
+  if let Some(Err(e)) = new_slug.map(lonk_core::validate_slug) {
+    eprintln!("--slug: {e}");
+    return EXIT_USAGE;
+  }
   // Like a new link: the flag, else the profile's default expiry.
   let expires_in = match expires {
     Some(raw) => parse_expires(raw),
@@ -920,7 +960,10 @@ fn run_point(target: &str, expires: Option<&str>, profile: Option<&str>) -> i32 
     Ok(t) => t,
     Err(code) => return code,
   };
-  let body = serde_json::json!(lonk_core::types::CreatePointerReq { expires_in });
+  let body = serde_json::json!(lonk_core::types::CreatePointerReq {
+    expires_in,
+    slug: new_slug.map(str::to_string),
+  });
   match call(
     &target,
     "POST",
@@ -928,6 +971,13 @@ fn run_point(target: &str, expires: Option<&str>, profile: Option<&str>) -> i32 
     Some(&body),
   ) {
     Ok(resp) => match resp.into_json::<lonk_core::types::LinkResp>() {
+      Ok(made) if new_slug.is_some_and(|asked| asked != made.id) => {
+        eprintln!(
+          "{} is too old to let you choose a slug; it made {}{} instead",
+          target.base, target.base, made.short_url
+        );
+        EXIT_USAGE
+      }
       Ok(made) => {
         println!("{}{}", target.base, made.short_url);
         EXIT_OK

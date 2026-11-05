@@ -23,6 +23,8 @@ Beyond plain short links, all optional:
 - **[Pointers](server.md#post-apilinksidpointers):** an admin can give an
   expired link a working successor, within
   [limits](server.md#pointer-limits) the link's creator sets.
+- **[Custom slugs](server.md#choosing-the-slug):** admins (or everyone, if
+  the server says so) can name a link instead of getting a generated slug.
 - **[Visit counts](server.md#visit-counts):** how often each link has been
   followed and when last, for its owner and admins. Nothing about visitors
   is stored.

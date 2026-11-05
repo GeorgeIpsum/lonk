@@ -40,6 +40,10 @@ where
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct CreateLinkReq {
   pub url: String,
+  /// The slug to give the link, in place of a generated one. Whether the
+  /// caller may choose is up to the server.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub slug: Option<String>,
   #[serde(default)]
   pub headers: Vec<(String, String)>,
   /// Seconds from now until the link stops working. Absent: it never does.
@@ -79,6 +83,9 @@ pub struct CreatePointerReq {
   /// Seconds from now until the pointer stops working. Absent: it never does.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_in: Option<u64>,
+  /// The slug to give the pointer, in place of a generated one.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub slug: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -202,6 +209,9 @@ pub struct Whoami {
   pub client: String,
   /// The lonk roles the caller holds; other roles in the token are left out.
   pub roles: Vec<String>,
+  /// The caller may choose the slug of a link they create.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub custom_slugs: bool,
 }
 
 /// `GET /api/links/<id>`: a list row plus the link's metadata.
@@ -370,6 +380,7 @@ mod tests {
   fn create_req_omits_expiry_unless_asked() {
     let never = CreateLinkReq {
       url: "https://e.com/x".into(),
+      slug: None,
       headers: vec![],
       expires_in: None,
       metadata: None,

@@ -115,6 +115,13 @@ old short URL stays dead.
   pointers a link may have at once, and ever.
 - A pointer is a copy, so it keeps working if the original is deleted.
 
+### Custom slugs
+
+`"slug": "spring-sale"` on `POST /api/links` (or `lonk --slug spring-sale
+<url>`) names the link instead of generating a slug: 3 to 64 letters,
+digits, `-` or `_`. `LONK_CUSTOM_SLUGS` sets who may: `off`, `admin` (the
+default) or `user`.
+
 ### Visit counts
 
 Each time a short link is followed the server adds one to its count and

@@ -482,3 +482,28 @@ fn metadata_is_refused_and_lookup_is_absent_while_auth_is_off() {
     .dispatch();
   assert_eq!(res.status(), Status::NotFound);
 }
+
+#[test]
+fn with_auth_off_nobody_chooses_a_slug_unless_the_server_lets_everyone() {
+  let body = r#"{"url": "https://example.com/s", "slug": "chosen"}"#;
+  let default = client();
+  let res = default
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(body)
+    .dispatch();
+  assert_eq!(res.status(), Status::Forbidden);
+
+  let settings = lonkd::Settings {
+    custom_slugs: lonkd::SlugPolicy::User,
+    ..lonkd::Settings::default()
+  };
+  let open = Client::tracked(lonkd::rocket_app_with(":memory:", None, settings)).unwrap();
+  let res = open
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(body)
+    .dispatch();
+  assert_eq!(res.status(), Status::Created);
+  assert_eq!(open.get("/chosen").dispatch().status(), Status::SeeOther);
+}

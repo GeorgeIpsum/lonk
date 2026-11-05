@@ -15,6 +15,7 @@
   </p>
   <form id="form">
     <input type="url" id="url" placeholder="https://example.com/very/long/url" required>
+    <input id="slug" placeholder="Custom slug (optional)" aria-label="Custom slug" pattern="[A-Za-z0-9_\-]{3,64}" title="3 to 64 letters, digits, - or _" hidden>
     <select id="expires" aria-label="Link expiry">
       <option value="">Never expires</option>
       <option value="3600">Expires in 1 hour</option>
