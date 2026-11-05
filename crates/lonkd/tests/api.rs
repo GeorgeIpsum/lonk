@@ -507,3 +507,12 @@ fn with_auth_off_nobody_chooses_a_slug_unless_the_server_lets_everyone() {
   assert_eq!(res.status(), Status::Created);
   assert_eq!(open.get("/chosen").dispatch().status(), Status::SeeOther);
 }
+
+#[test]
+fn with_auth_off_there_is_no_audit_log() {
+  let client = client();
+  assert_eq!(
+    client.get("/api/audit").dispatch().status(),
+    Status::NotFound
+  );
+}

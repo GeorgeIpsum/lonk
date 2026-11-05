@@ -76,6 +76,20 @@ fn run(cli: Cli) -> i32 {
     Some(Cmd::List { all, owner, limit }) => {
       run_list(*all, owner.as_deref(), *limit, cli.profile.as_deref())
     }
+    Some(Cmd::Audit {
+      link,
+      actor,
+      action,
+      limit,
+    }) => run_audit(
+      [
+        ("link", link.as_deref()),
+        ("actor", actor.as_deref()),
+        ("action", action.as_deref()),
+      ],
+      *limit,
+      cli.profile.as_deref(),
+    ),
     Some(Cmd::Rm { targets }) => run_rm(targets, cli.profile.as_deref()),
     Some(Cmd::Disable { targets }) => run_switch(targets, false, cli.profile.as_deref()),
     Some(Cmd::Enable { targets }) => run_switch(targets, true, cli.profile.as_deref()),
@@ -1316,6 +1330,89 @@ fn run_list(all: bool, owner: Option<&str>, limit: u32, profile: Option<&str>) -
     }
     remaining -= page;
     before = rows.last().map(|r| r.id.clone());
+  }
+  EXIT_OK
+}
+
+/// `lonk audit`: the server's record of changes, newest first.
+fn run_audit(filters: [(&str, Option<&str>); 3], limit: u32, profile: Option<&str>) -> i32 {
+  let mut query = String::new();
+  for (name, value) in filters {
+    let Some(value) = value else { continue };
+    // A link may be given as its short URL, like everywhere else.
+    let value = if name == "link" {
+      match extract_slug(value) {
+        Ok(slug) => slug,
+        Err(e) => {
+          eprintln!("{e}");
+          return EXIT_USAGE;
+        }
+      }
+    } else {
+      value.to_string()
+    };
+    let encoded = value
+      .replace('%', "%25")
+      .replace('&', "%26")
+      .replace('#', "%23")
+      .replace('+', "%2B")
+      .replace(' ', "%20");
+    query.push_str(&format!("&{name}={encoded}"));
+  }
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  let mut remaining = limit;
+  let mut before: Option<i64> = None;
+  while remaining > 0 {
+    let page = remaining.min(LIST_PAGE);
+    let mut path = format!("/api/audit?limit={page}{query}");
+    if let Some(before) = before {
+      path.push_str(&format!("&before={before}"));
+    }
+    let rows: Vec<lonk_core::types::AuditEntry> = match call(&target, "GET", &path, None) {
+      Ok(resp) => match resp.into_json() {
+        Ok(rows) => rows,
+        Err(e) => {
+          eprintln!("bad response: {e}");
+          return EXIT_NETWORK;
+        }
+      },
+      Err(CallError::Status(404, _)) => {
+        eprintln!(
+          "{} has no audit log (authentication is off, or the server is too old)",
+          target.base
+        );
+        return EXIT_USAGE;
+      }
+      Err(CallError::Status(403, msg)) => {
+        eprintln!("{msg}");
+        return EXIT_USAGE;
+      }
+      Err(e) => {
+        eprintln!("{}", e.message());
+        return EXIT_NETWORK;
+      }
+    };
+    for row in &rows {
+      println!(
+        "{}\t{}\t{}\t{}\t{}",
+        row.at,
+        row.action,
+        row.link_id.as_deref().unwrap_or("-"),
+        row.actor_client,
+        row
+          .detail
+          .as_ref()
+          .map_or("-".to_string(), |d| d.to_string())
+      );
+    }
+    if (rows.len() as u32) < page {
+      break;
+    }
+    remaining -= page;
+    before = rows.last().map(|r| r.id);
   }
   EXIT_OK
 }

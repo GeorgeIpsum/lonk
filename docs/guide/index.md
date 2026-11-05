@@ -27,6 +27,8 @@ Beyond plain short links, all optional:
   the server says so) can name a link instead of getting a generated slug.
 - **[Disabling](server.md#post-apilinksiddisable-and-enable):** a link can
   be switched off without deleting it, and back on.
+- **[Audit log](server.md#get-apiaudit):** admins can see who created,
+  deleted, disabled and enabled which links.
 - **[Visit counts](server.md#visit-counts):** how often each link has been
   followed and when last, for its owner and admins. Nothing about visitors
   is stored.

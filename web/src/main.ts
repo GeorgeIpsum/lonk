@@ -36,6 +36,9 @@ const mineTitle = $('#mine-title');
 const scope = $('#scope');
 const allLinks = $<HTMLInputElement>('#all-links');
 const slugInput = $<HTMLInputElement>('#slug');
+const activity = $('#activity');
+const loadActivity = $<HTMLButtonElement>('#load-activity');
+const activityList = $<HTMLUListElement>('#activity-list');
 const lookup = $('#lookup');
 const lookupForm = $<HTMLFormElement>('#lookup-form');
 const lookupId = $<HTMLInputElement>('#lookup-id');
@@ -82,6 +85,8 @@ function renderAccount() {
   if (!creator) result.hidden = true;
   mine.hidden = user === null || !canCreate();
   scope.hidden = !isAdmin();
+  activity.hidden = user === null || !isAdmin();
+  if (activity.hidden) activityList.replaceChildren();
   lookup.hidden = user === null || !(isAdmin() || isReader());
   if (lookup.hidden) lookupResult.hidden = true;
 }
@@ -430,6 +435,43 @@ lookupForm.addEventListener('submit', async (e) => {
     lookupResult.replaceChildren(none);
   }
   lookupResult.hidden = false;
+});
+
+const ACTIONS: Record<string, string> = {
+  'link.create': 'created',
+  'link.delete': 'deleted',
+  'link.disable': 'disabled',
+  'link.enable': 'enabled',
+  'pointer.create': 'created the pointer',
+};
+
+// The audit log, for admins: the 50 most recent changes.
+loadActivity.addEventListener('click', async () => {
+  error.hidden = true;
+  loadActivity.disabled = true;
+  try {
+    const entries = await client.auditLog({ limit: 50 });
+    activityList.replaceChildren(
+      ...entries.map((entry) => {
+        const item = document.createElement('li');
+        const what = ACTIONS[entry.action] ?? entry.action;
+        let text = `${localTime(entry.at)}: ${entry.actor_client} ${what} ${entry.link_id ?? ''}`;
+        if (typeof entry.detail?.points_to === 'string') text += ` to ${entry.detail.points_to}`;
+        if (entry.detail && 'owner' in entry.detail) text += " (someone else's link)";
+        item.textContent = text;
+        return item;
+      }),
+    );
+    if (entries.length === 0) {
+      const none = document.createElement('li');
+      none.textContent = 'Nothing has been recorded yet.';
+      activityList.append(none);
+    }
+  } catch (err) {
+    if (!sessionEnded(err)) showError(err);
+  } finally {
+    loadActivity.disabled = false;
+  }
 });
 
 /** Ask the server which roles the signed-in person holds. */

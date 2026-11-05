@@ -35,6 +35,7 @@ With [authentication](#authentication) on, these are added:
 | `GET /api/links/<id>` | One link with its metadata, for its owner, an admin or a read-only client |
 | `DELETE /api/links/<id>` | Delete a link you own (any link, for an admin)        |
 | `POST /api/links/<id>/disable`, `/enable` | Switch a link you own off without deleting it, and back on |
+| `GET /api/audit` | Admin only: who created, deleted, disabled and enabled what |
 | `POST /api/links/<id>/pointers` | Admin only: a new link that takes over from a pointable one |
 | `GET /api/whoami`   | The caller's subject, client and lonk roles                |
 

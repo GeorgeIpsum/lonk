@@ -1,9 +1,11 @@
-use lonk_core::types::{LinkDetail, LinkSummary, PointerCounts, VisitCounts};
+use lonk_core::types::{AuditEntry, LinkDetail, LinkSummary, PointerCounts, VisitCounts};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-pub struct Db(Mutex<Connection>);
+/// The one connection, shared: a clone is another handle to it.
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
 
 /// Who created a link: the issuer's subject id and the OAuth client used.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,7 +23,7 @@ pub enum ListFilter<'a> {
 }
 
 /// The `PRAGMA user_version` of a fully migrated database.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -110,7 +112,61 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 8 {
+    // 8: a record of who changed what. `detail` is a small JSON object or
+    // NULL; it never holds a destination, headers or metadata.
+    conn.execute_batch(
+      "BEGIN;
+       CREATE TABLE audit (
+         id           INTEGER PRIMARY KEY,
+         at           INTEGER NOT NULL,
+         actor_sub    TEXT NOT NULL,
+         actor_client TEXT NOT NULL,
+         action       TEXT NOT NULL,
+         link_id      TEXT,
+         detail       TEXT
+       );
+       CREATE INDEX audit_link ON audit(link_id);
+       PRAGMA user_version = 8;
+       COMMIT;",
+    )?;
+  }
   Ok(())
+}
+
+/// One more row of the audit log, as part of the change it records. With
+/// no actor (auth off) nothing is recorded: there is nobody to name.
+fn record(
+  conn: &Connection,
+  actor: Option<Owner<'_>>,
+  action: &str,
+  link: Option<&str>,
+  detail: Option<serde_json::Value>,
+) -> rusqlite::Result<()> {
+  let Some(actor) = actor else {
+    return Ok(());
+  };
+  conn.execute(
+    "INSERT INTO audit (at, actor_sub, actor_client, action, link_id, detail)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    rusqlite::params![
+      now(),
+      actor.sub,
+      actor.client,
+      action,
+      link,
+      detail.map(|d| d.to_string())
+    ],
+  )?;
+  Ok(())
+}
+
+/// Which audit entries `Db::audit` returns; `None` is any.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AuditFilter<'a> {
+  pub link: Option<&'a str>,
+  pub actor: Option<&'a str>,
+  pub action: Option<&'a str>,
 }
 
 /// Now, in unix seconds.
@@ -198,7 +254,7 @@ impl Db {
       [],
     )?;
     migrate(&conn)?;
-    Ok(Db(Mutex::new(conn)))
+    Ok(Db(Arc::new(Mutex::new(conn))))
   }
 
   /// Returns Ok(false) if `id` already exists. `headers_json` is a JSON array
@@ -228,10 +284,11 @@ impl Db {
     owner: Option<Owner<'_>>,
     extras: Extras<'_>,
   ) -> rusqlite::Result<bool> {
-    let conn = self.0.lock().unwrap();
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction()?;
     // A slug that still names a family of pointers is not given out again,
     // even after the original it named is deleted.
-    let n = conn.execute(
+    let n = tx.execute(
       "INSERT OR IGNORE INTO links
          (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param,
           pointable, max_live_pointers, max_total_pointers)
@@ -251,6 +308,10 @@ impl Db {
         extras.max_total_pointers
       ],
     )?;
+    if n == 1 {
+      record(&tx, owner, "link.create", Some(id), None)?;
+    }
+    tx.commit()?;
     Ok(n == 1)
   }
 
@@ -315,6 +376,13 @@ impl Db {
       "INSERT INTO pointer_families (root, made) VALUES (?1, 1)
        ON CONFLICT(root) DO UPDATE SET made = made + 1",
       [&root],
+    )?;
+    record(
+      &tx,
+      Some(owner),
+      "pointer.create",
+      Some(id),
+      Some(serde_json::json!({ "points_to": target })),
     )?;
     tx.commit()?;
     Ok(Pointed::Made)
@@ -409,38 +477,56 @@ impl Db {
     rows.collect()
   }
 
-  /// Switch a link off (`by`: who is doing it) or back on (`None`).
-  /// Disabling a link that is already disabled keeps the first record of
-  /// when and by whom. Returns Ok(false) if there was no such link.
-  pub fn set_disabled(&self, id: &str, by: Option<&str>) -> rusqlite::Result<bool> {
-    let conn = self.0.lock().unwrap();
-    let n = match by {
-      Some(by) => conn.execute(
-        "UPDATE links SET disabled_by = COALESCE(disabled_by, ?2),
-                          disabled_at = COALESCE(disabled_at, ?3)
-         WHERE id = ?1",
-        rusqlite::params![id, by, now()],
-      )?,
-      None => conn.execute(
-        "UPDATE links SET disabled_at = NULL, disabled_by = NULL WHERE id = ?1",
+  /// Switch a link off (`on` false) or back on. Returns whether that
+  /// changed anything: disabling a disabled link keeps the first record of
+  /// when and by whom, and enabling an enabled one does nothing.
+  pub fn set_disabled(&self, id: &str, on: bool, actor: Owner<'_>) -> rusqlite::Result<bool> {
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction()?;
+    let owner: Option<Option<String>> = tx
+      .query_row("SELECT owner_sub FROM links WHERE id = ?1", [id], |row| {
+        row.get(0)
+      })
+      .optional()?;
+    let n = if on {
+      tx.execute(
+        "UPDATE links SET disabled_at = NULL, disabled_by = NULL
+         WHERE id = ?1 AND disabled_at IS NOT NULL",
         [id],
-      )?,
+      )?
+    } else {
+      tx.execute(
+        "UPDATE links SET disabled_by = ?2, disabled_at = ?3
+         WHERE id = ?1 AND disabled_at IS NULL",
+        rusqlite::params![id, actor.sub, now()],
+      )?
     };
+    if n == 1 {
+      let action = if on { "link.enable" } else { "link.disable" };
+      record(
+        &tx,
+        Some(actor),
+        action,
+        Some(id),
+        others(owner.flatten(), actor),
+      )?;
+    }
+    tx.commit()?;
     Ok(n == 1)
   }
 
-  /// Returns Ok(false) if there was no such link.
-  pub fn delete(&self, id: &str) -> rusqlite::Result<bool> {
+  /// `delete`, recorded as done by `actor`.
+  pub fn delete_as(&self, id: &str, actor: Option<Owner<'_>>) -> rusqlite::Result<bool> {
     let mut conn = self.0.lock().unwrap();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let root: Option<String> = tx
+    let found: Option<(String, Option<String>)> = tx
       .query_row(
-        "SELECT COALESCE(points_to, id) FROM links WHERE id = ?1",
+        "SELECT COALESCE(points_to, id), owner_sub FROM links WHERE id = ?1",
         [id],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
       )
       .optional()?;
-    let Some(root) = root else {
+    let Some((root, owner)) = found else {
       return Ok(false);
     };
     tx.execute("DELETE FROM links WHERE id = ?1", [id])?;
@@ -451,8 +537,61 @@ impl Db {
        WHERE root = ?1 AND NOT EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
       [&root],
     )?;
+    if let Some(actor) = actor {
+      record(
+        &tx,
+        Some(actor),
+        "link.delete",
+        Some(id),
+        others(owner, actor),
+      )?;
+    }
     tx.commit()?;
     Ok(true)
+  }
+
+  /// The audit log, newest first. `before` is the id of the last entry of
+  /// the previous page.
+  pub fn audit(
+    &self,
+    filter: AuditFilter<'_>,
+    before: Option<i64>,
+    limit: u32,
+  ) -> rusqlite::Result<Vec<AuditEntry>> {
+    let conn = self.0.lock().unwrap();
+    let mut stmt = conn.prepare(
+      "SELECT id, at, actor_sub, actor_client, action, link_id, detail FROM audit
+       WHERE (?1 IS NULL OR link_id = ?1) AND (?2 IS NULL OR actor_sub = ?2)
+         AND (?3 IS NULL OR action = ?3) AND (?4 IS NULL OR id < ?4)
+       ORDER BY id DESC LIMIT ?5",
+    )?;
+    let rows = stmt.query_map(
+      rusqlite::params![filter.link, filter.actor, filter.action, before, limit],
+      |row| {
+        let detail: Option<String> = row.get(6)?;
+        Ok(AuditEntry {
+          id: row.get(0)?,
+          at: lonk_core::expiry::format_utc(row.get(1)?),
+          actor_sub: row.get(2)?,
+          actor_client: row.get(3)?,
+          action: row.get(4)?,
+          link_id: row.get(5)?,
+          detail: detail.and_then(|json| serde_json::from_str(&json).ok()),
+        })
+      },
+    )?;
+    rows.collect()
+  }
+
+  /// Drop audit entries older than `secs` seconds. Returns how many.
+  pub fn trim_audit(&self, secs: i64) -> rusqlite::Result<usize> {
+    let conn = self.0.lock().unwrap();
+    conn.execute("DELETE FROM audit WHERE at < ?1", [now() - secs])
+  }
+
+  /// Returns Ok(false) if there was no such link.
+  pub fn delete(&self, id: &str) -> rusqlite::Result<bool> {
+    self.delete_as(id, None)
   }
 
   /// The destination of a link that still redirects.
@@ -525,6 +664,12 @@ impl Db {
       )
       .optional()
   }
+}
+
+/// What an audit entry says when the actor acted on a link that is not
+/// theirs: whose it is (`null` for a link with no owner).
+fn others(owner: Option<String>, actor: Owner<'_>) -> Option<serde_json::Value> {
+  (owner.as_deref() != Some(actor.sub)).then(|| serde_json::json!({ "owner": owner }))
 }
 
 /// Live and ever-made pointers of the original with slug `root`.

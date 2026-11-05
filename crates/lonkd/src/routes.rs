@@ -8,12 +8,12 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, Db, Extras, ListFilter, Owner, Pointed};
+use crate::db::{gen_slug, AuditFilter, Db, Extras, ListFilter, Owner, Pointed};
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
 use lonk_core::types::{
-  CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, PointerLimit, StatusResp,
-  ValidResp, Whoami,
+  AuditEntry, CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, PointerLimit,
+  StatusResp, ValidResp, Whoami,
 };
 use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
@@ -458,7 +458,14 @@ pub fn delete_link(
     Some(link) if may_manage(&access, link.owner_sub.as_deref()) => {}
     _ => return Err(not_found()),
   }
-  db.delete(id).map_err(db_error)?;
+  let actor = match &access {
+    Access::Open => None,
+    Access::Principal(p) => Some(Owner {
+      sub: &p.sub,
+      client: &p.client_id,
+    }),
+  };
+  db.delete_as(id, actor).map_err(db_error)?;
   Ok(Status::NoContent)
 }
 
@@ -481,7 +488,11 @@ pub fn disable_link(
     Some(link) if who.is_admin() || link.owner_sub.as_deref() == Some(who.sub.as_str()) => {}
     _ => return Err(not_found()),
   }
-  db.set_disabled(id, Some(&who.sub)).map_err(db_error)?;
+  let actor = Owner {
+    sub: &who.sub,
+    client: &who.client_id,
+  };
+  db.set_disabled(id, false, actor).map_err(db_error)?;
   Ok(Status::NoContent)
 }
 
@@ -508,8 +519,49 @@ pub fn enable_link(
       "an admin disabled this link; only an admin can enable it",
     ));
   }
-  db.set_disabled(id, None).map_err(db_error)?;
+  let actor = Owner {
+    sub: &who.sub,
+    client: &who.client_id,
+  };
+  db.set_disabled(id, true, actor).map_err(db_error)?;
   Ok(Status::NoContent)
+}
+
+/// Who changed what, newest first: links created, deleted, disabled and
+/// enabled, and pointers made. Admins only. Filter with `link` (a slug),
+/// `actor` (a `sub`) and `action`; page with `before` (the `id` of the last
+/// entry seen) and `limit`.
+/// Not available while auth is off: nothing is recorded without a caller.
+#[rocket::get("/api/audit?<link>&<actor>&<action>&<before>&<limit>")]
+#[allow(clippy::too_many_arguments)]
+pub fn audit_log(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  link: Option<&str>,
+  actor: Option<&str>,
+  action: Option<&str>,
+  before: Option<i64>,
+  limit: Option<u32>,
+) -> Result<NoStore<Json<Vec<AuditEntry>>>, ApiError> {
+  let Access::Principal(who) = admit(gate, auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  if !who.is_admin() {
+    return Err(api_error(
+      Status::Forbidden,
+      "the audit log requires the lonk-admin role",
+    ));
+  }
+  let filter = AuditFilter {
+    link,
+    actor,
+    action,
+  };
+  let limit = limit.unwrap_or(LIST_DEFAULT_LIMIT).clamp(1, LIST_MAX_LIMIT);
+  db.audit(filter, before, limit)
+    .map(|rows| NoStore(Json(rows)))
+    .map_err(db_error)
 }
 
 /// A lookup response; never to be stored by anything in between.

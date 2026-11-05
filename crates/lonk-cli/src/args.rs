@@ -186,6 +186,22 @@ pub enum Cmd {
     #[arg(value_name = "LINK", required = true)]
     targets: Vec<String>,
   },
+  /// Print who changed what on the server, newest first (needs the admin
+  /// role): time, action, link, who, and any detail
+  Audit {
+    /// Only changes to this link (slug or full short URL)
+    #[arg(long, value_name = "LINK")]
+    link: Option<String>,
+    /// Only changes made by this subject id
+    #[arg(long, value_name = "SUB")]
+    actor: Option<String>,
+    /// Only this kind of change, e.g. link.delete
+    #[arg(long, value_name = "ACTION")]
+    action: Option<String>,
+    /// Stop after this many entries
+    #[arg(long, value_name = "N", default_value_t = 100)]
+    limit: u32,
+  },
   /// Switch links off without deleting them: they stop redirecting but
   /// keep everything else, and `lonk enable` brings them back
   Disable {

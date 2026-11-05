@@ -210,6 +210,26 @@ pub struct VisitCounts {
   pub family: Option<u64>,
 }
 
+/// One row of `GET /api/audit`: a change, and who made it.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct AuditEntry {
+  /// Increases with time; pass the last one seen as `before` for the next page.
+  pub id: i64,
+  /// UTC, `YYYY-MM-DD HH:MM:SS`.
+  pub at: String,
+  pub actor_sub: String,
+  pub actor_client: String,
+  /// `link.create`, `link.delete`, `link.disable`, `link.enable` or
+  /// `pointer.create`.
+  pub action: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub link_id: Option<String>,
+  /// A few facts about the change, e.g. `{"points_to": "…"}`, or
+  /// `{"owner": "…"}` when the actor changed someone else's link.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub detail: Option<Value>,
+}
+
 /// `GET /api/whoami`: the caller as the server sees them.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct Whoami {

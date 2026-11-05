@@ -1696,3 +1696,116 @@ fn a_disabled_pointer_still_uses_its_live_slot_and_pointers_are_independent() {
   assert_eq!(followed(&w, first).0, Status::SeeOther);
   assert!(lookup(&w, &admin(), first).get("disabled").is_none());
 }
+
+fn audit(w: &World, who: &Caller, query: &str) -> Vec<Value> {
+  w.list(who, &format!("/api/audit{query}"))
+}
+
+#[test]
+fn the_audit_log_records_who_changed_what() {
+  let w = world();
+  let body = r#"{"url": "https://example.com/secret?token=1", "pointable": true,
+                 "metadata": {"private": "yes"}, "headers": [["X-Private", "1"]]}"#;
+  let made = create_body(&w, &alice(), body);
+  let id = made["id"].as_str().unwrap();
+  let (_, pointer) = point(&w, &admin(), id, "{}");
+  let pointer = pointer["id"].as_str().unwrap();
+  switch(&w, &alice(), id, "disable");
+  switch(&w, &alice(), id, "disable"); // no change, no entry
+  switch(&w, &admin(), id, "enable");
+  let gone = w.send(&admin(), Method::Delete, &format!("/api/links/{id}"), None);
+  assert_eq!(gone.status(), Status::NoContent);
+  // Reading leaves no trace.
+  followed(&w, pointer);
+  lookup(&w, &admin(), pointer);
+
+  let log = audit(&w, &admin(), "");
+  let seen: Vec<(&str, &str, &str)> = log
+    .iter()
+    .map(|e| {
+      (
+        e["action"].as_str().unwrap(),
+        e["link_id"].as_str().unwrap(),
+        e["actor_sub"].as_str().unwrap(),
+      )
+    })
+    .collect();
+  assert_eq!(
+    seen,
+    vec![
+      ("link.delete", id, "sub-admin"),
+      ("link.enable", id, "sub-admin"),
+      ("link.disable", id, "sub-alice"),
+      ("pointer.create", pointer, "sub-admin"),
+      ("link.create", id, "sub-alice"),
+    ]
+  );
+  assert_eq!(log[3]["detail"]["points_to"], id);
+  // Acting on someone else's link says whose; on your own, nothing.
+  assert_eq!(log[0]["detail"]["owner"], "sub-alice");
+  assert_eq!(log[1]["detail"]["owner"], "sub-alice");
+  assert!(log[2].get("detail").is_none());
+  assert_eq!(log[4]["actor_client"], "machine-a");
+  assert_eq!(log[4]["at"].as_str().unwrap().len(), 19);
+  // The log never repeats what a link carries.
+  let text = serde_json::to_string(&log).unwrap();
+  for private in ["example.com", "token=1", "X-Private", "private"] {
+    assert!(!text.contains(private), "{private} in {text}");
+  }
+}
+
+#[test]
+fn the_audit_log_is_for_admins_and_can_be_filtered_and_paged() {
+  let w = world();
+  let a = w.create(&alice(), DEAD_URL);
+  let b = w.create(&bob(), DEAD_URL);
+  switch(&w, &bob(), &b, "disable");
+  for who in [alice(), reader()] {
+    let res = w.send(&who, Method::Get, "/api/audit", None);
+    assert_eq!(res.status(), Status::Forbidden);
+  }
+  assert_eq!(
+    w.client.get("/api/audit").dispatch().status(),
+    Status::Unauthorized
+  );
+
+  assert_eq!(audit(&w, &admin(), "").len(), 3);
+  let for_link = audit(&w, &admin(), &format!("?link={b}"));
+  assert_eq!(for_link.len(), 2);
+  assert!(for_link.iter().all(|e| e["link_id"] == b.as_str()));
+  let by_alice = audit(&w, &admin(), "?actor=sub-alice");
+  assert_eq!(by_alice.len(), 1);
+  assert_eq!(by_alice[0]["link_id"], a.as_str());
+  assert_eq!(audit(&w, &admin(), "?action=link.disable").len(), 1);
+
+  let first = audit(&w, &admin(), "?limit=2");
+  assert_eq!(first.len(), 2);
+  let rest = audit(&w, &admin(), &format!("?limit=2&before={}", first[1]["id"]));
+  assert_eq!(rest.len(), 1);
+  assert_eq!(rest[0]["action"], "link.create");
+  assert_eq!(rest[0]["link_id"], a.as_str());
+}
+
+#[test]
+fn old_audit_entries_are_trimmed_when_the_server_says_so() {
+  let w = world();
+  w.create(&alice(), DEAD_URL);
+  w.create(&alice(), DEAD_URL);
+  let conn = rusqlite::Connection::open(&w.db_path).unwrap();
+  conn
+    .execute(
+      "UPDATE audit SET at = at - 40 * 86400 WHERE id = (SELECT MIN(id) FROM audit)",
+      [],
+    )
+    .unwrap();
+  let db = Db::open(&w.db_path).unwrap();
+  let keep_all = lonkd::Settings::default();
+  lonkd::housekeep(&db, &keep_all);
+  assert_eq!(audit(&w, &admin(), "").len(), 2);
+  let month = lonkd::Settings {
+    audit_retention_days: Some(30),
+    ..lonkd::Settings::default()
+  };
+  lonkd::housekeep(&db, &month);
+  assert_eq!(audit(&w, &admin(), "").len(), 1);
+}
