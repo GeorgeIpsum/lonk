@@ -1,4 +1,4 @@
-use lonk_core::types::{LinkDetail, LinkSummary, PointerCounts};
+use lonk_core::types::{LinkDetail, LinkSummary, PointerCounts, VisitCounts};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Mutex;
@@ -19,6 +19,9 @@ pub enum ListFilter<'a> {
   /// Every link, including ones with no owner.
   All,
 }
+
+/// The `PRAGMA user_version` of a fully migrated database.
+pub const SCHEMA_VERSION: i64 = 6;
 
 /// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -82,6 +85,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        INSERT INTO pointer_families (root, made)
          SELECT points_to, COUNT(*) FROM links WHERE points_to IS NOT NULL GROUP BY points_to;
        PRAGMA user_version = 5;
+       COMMIT;",
+    )?;
+  }
+  if version < 6 {
+    // 6: how often a link has been followed, and when last (unix seconds;
+    // NULL is never). Nothing about who followed it is kept.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN visits INTEGER NOT NULL DEFAULT 0;
+       ALTER TABLE links ADD COLUMN last_visited_at INTEGER;
+       PRAGMA user_version = 6;
        COMMIT;",
     )?;
   }
@@ -307,11 +321,12 @@ impl Db {
     conn
       .query_row(
         "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
-                pointable, points_to, max_live_pointers, max_total_pointers, metadata
+                pointable, points_to, max_live_pointers, max_total_pointers, visits,
+                last_visited_at, metadata
          FROM links WHERE id = ?1",
         [id],
         |row| {
-          let metadata: Option<String> = row.get(12)?;
+          let metadata: Option<String> = row.get(14)?;
           Ok(LinkDetail {
             link: summary(row, now)?,
             metadata: metadata.and_then(|json| serde_json::from_str(&json).ok()),
@@ -356,7 +371,8 @@ impl Db {
     let conn = self.0.lock().unwrap();
     let mut stmt = conn.prepare(
       "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
-              pointable, points_to, max_live_pointers, max_total_pointers
+              pointable, points_to, max_live_pointers, max_total_pointers, visits,
+              last_visited_at
        FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
@@ -407,7 +423,45 @@ impl Db {
       .optional()
   }
 
-  /// What following a link that still redirects needs.
+  /// How often the links of `id`'s family (the original and its pointers)
+  /// have been followed, all together. `None` if there is no such link.
+  pub fn family_visits(&self, id: &str) -> rusqlite::Result<Option<u64>> {
+    let conn = self.0.lock().unwrap();
+    conn
+      .query_row(
+        "SELECT (SELECT COALESCE(SUM(visits), 0) FROM links
+                 WHERE id = root.slug OR points_to = root.slug)
+         FROM (SELECT COALESCE(points_to, id) AS slug FROM links WHERE id = ?1) AS root",
+        [id],
+        |row| row.get::<_, i64>(0),
+      )
+      .optional()
+      .map(|n| n.map(|n| n as u64))
+  }
+
+  /// What following a link that still redirects needs, counting the visit.
+  pub fn visit(&self, id: &str) -> rusqlite::Result<Option<Target>> {
+    let conn = self.0.lock().unwrap();
+    conn
+      .query_row(
+        concat!(
+          "UPDATE links SET visits = visits + 1, last_visited_at = ?2 WHERE id = ?1 AND ",
+          live!(2),
+          " RETURNING url, headers, ref_param"
+        ),
+        rusqlite::params![id, now()],
+        |row| {
+          Ok(Target {
+            url: row.get(0)?,
+            headers: serde_json::from_str(&row.get::<_, String>(1)?).unwrap_or_default(),
+            ref_param: row.get(2)?,
+          })
+        },
+      )
+      .optional()
+  }
+
+  /// What following a link that still redirects needs, without counting.
   pub fn get_link(&self, id: &str) -> rusqlite::Result<Option<Target>> {
     let conn = self.0.lock().unwrap();
     conn
@@ -454,7 +508,7 @@ fn counts(conn: &Connection, root: &str) -> rusqlite::Result<PointerCounts> {
 
 /// A row selected as `id, url, created_at, headers, owner_sub, owner_client,
 /// expires_at, ref_param, pointable, points_to, max_live_pointers,
-/// max_total_pointers`.
+/// max_total_pointers, visits, last_visited_at`.
 fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
   let expires_at: Option<i64> = row.get(6)?;
   Ok(LinkSummary {
@@ -471,6 +525,13 @@ fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
     points_to: row.get(9)?,
     max_live_pointers: row.get(10)?,
     max_total_pointers: row.get(11)?,
+    visits: Some(VisitCounts {
+      count: row.get::<_, i64>(12)? as u64,
+      last: row
+        .get::<_, Option<i64>>(13)?
+        .map(lonk_core::expiry::format_utc),
+      family: None,
+    }),
   })
 }
 
@@ -595,7 +656,7 @@ mod tests {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-      assert_eq!(version, 5);
+      assert_eq!(version, SCHEMA_VERSION);
     }
     let db = Db::open(path).unwrap();
     assert!(db

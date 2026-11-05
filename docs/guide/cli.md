@@ -202,9 +202,17 @@ lonk show Ab3xY7q            # or the full short URL
   },
   "owner_client": "build-server",
   "owner_sub": "...",
-  "url": "https://example.com/a"
+  "url": "https://example.com/a",
+  "visits": {
+    "count": 12,
+    "last": "2026-11-05 09:30:00"
+  }
 }
 ```
+
+`visits` is how often the link has been followed and when last (see
+[Visit counts](server.md#visit-counts)). You get it for your own links and
+as an admin, not as a `lonk-reader` client.
 
 The metadata must be a JSON object, at most 16 levels deep and within the
 server's size limit (16 KiB unless the server says otherwise); invalid

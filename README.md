@@ -115,6 +115,13 @@ old short URL stays dead.
   pointers a link may have at once, and ever.
 - A pointer is a copy, so it keeps working if the original is deleted.
 
+### Visit counts
+
+Each time a short link is followed the server adds one to its count and
+notes the time, and nothing about the visitor. The link's owner and admins
+see `"visits": {"count": 12, "last": "…"}` in the list and on lookup
+(`lonk show`); `HEAD` requests, QR codes and status checks do not count.
+
 ### Custom response headers
 
 Headers stored on a link are attached to the **303 redirect response** —

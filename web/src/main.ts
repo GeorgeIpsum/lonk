@@ -5,6 +5,7 @@ import {
   type HeaderPair,
   type LinkDetail,
   type PointerCounts,
+  type VisitCounts,
   type LinkResponse,
   type LinkSummary,
 } from 'lonk-client';
@@ -180,6 +181,16 @@ function limitReached(detail: LinkDetail, used?: PointerCounts): string | undefi
  * One link, in full. Metadata is shown to admins only, and always as text:
  * it is whatever the link's creator stored.
  */
+function visitText(visits: VisitCounts): string {
+  if (visits.count === 0 && !visits.family) return 'None yet';
+  let text = String(visits.count);
+  if (visits.last) text += `, last ${localTime(visits.last)}`;
+  if (visits.family !== undefined && visits.family !== visits.count) {
+    text += ` (${visits.family} with its pointers)`;
+  }
+  return text;
+}
+
 function renderDetail(detail: LinkDetail): HTMLElement {
   const list = document.createElement('dl');
   list.className = 'detail';
@@ -193,6 +204,7 @@ function renderDetail(detail: LinkDetail): HTMLElement {
     list.append(...row('Expiry', detail.expired ? `Expired ${when}` : `Expires ${when}`));
   }
   if (detail.owner_client) list.append(...row('Created by', detail.owner_client));
+  if (detail.visits) list.append(...row('Visits', visitText(detail.visits)));
   if (detail.ref) list.append(...row('Adds to destination', `?${detail.ref}=${detail.id}`));
   for (const [name, value] of detail.headers ?? []) {
     list.append(...row('Response header', `${name}: ${value}`));
@@ -243,6 +255,12 @@ function renderLinks(list: LinkSummary[]) {
         }
       });
       item.append(anchor, target);
+      if (link.visits) {
+        const visits = document.createElement('span');
+        visits.className = 'visits';
+        visits.textContent = link.visits.count === 1 ? '1 visit' : `${link.visits.count} visits`;
+        item.append(visits);
+      }
       if (link.expires_at) {
         const when = document.createElement('span');
         when.className = 'expiry';

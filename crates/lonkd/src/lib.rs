@@ -128,6 +128,7 @@ pub fn rocket_app_with(
         routes::whoami,
         routes::auth_metadata,
         routes::follow_link,
+        routes::peek_link,
         routes::qr_svg,
         routes::valid_url,
         routes::link_status,

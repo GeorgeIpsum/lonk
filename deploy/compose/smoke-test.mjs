@@ -299,6 +299,20 @@ try {
   res = await api(key, token, 'DELETE', `/api/links/${limited.id}`);
   check('the owner tidies the limited link away', res.status === 204, `status ${res.status}`);
 
+  // Visit counts: only following the link counts, and only its owner and admins see them.
+  res = await api(key, token, 'GET', `/api/links/${tagged.id}`);
+  const visitsBefore = (await res.json()).visits?.count;
+  await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
+  await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
+  await fetch(`${LONK}/${tagged.id}`, { method: 'HEAD', redirect: 'manual' });
+  await fetch(`${LONK}/${tagged.id}/qr`);
+  res = await api(key, token, 'GET', `/api/links/${tagged.id}`);
+  const visits = (await res.json()).visits;
+  check('following a link is counted, HEAD and the QR code are not',
+    visits?.count === visitsBefore + 2 && typeof visits?.last === 'string', JSON.stringify(visits));
+  res = await api(readerKey, readerTok, 'GET', `/api/links/${tagged.id}`);
+  check('a reader is not told the visits', res.status === 200 && (await res.json()).visits === undefined);
+
   res = await api(key, token, 'DELETE', `/api/links/${tagged.id}`);
   check('the owner tidies the link away', res.status === 204, `status ${res.status}`);
 
