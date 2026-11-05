@@ -94,6 +94,10 @@ fn run(cli: Cli) -> i32 {
     Some(Cmd::Disable { targets }) => run_switch(targets, false, cli.profile.as_deref()),
     Some(Cmd::Enable { targets }) => run_switch(targets, true, cli.profile.as_deref()),
     None if cli.valid => run_valid(&cli.urls),
+    None if cli.batch.is_some() && !cli.urls.is_empty() => {
+      eprintln!("--batch reads its URLs from the file: give no URLs on the command line");
+      EXIT_USAGE
+    }
     None => run_shorten(&cli),
   }
 }
@@ -432,9 +436,116 @@ fn prompt_base_url() -> Option<String> {
   }
 }
 
+/// The URLs of a `--batch` file (`-` is stdin): one per line, skipping
+/// blank lines and lines starting with `#`.
+fn read_batch(path: &str) -> Result<Vec<String>, String> {
+  let text = if path == "-" {
+    std::io::read_to_string(std::io::stdin()).map_err(|e| format!("cannot read stdin: {e}"))?
+  } else {
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?
+  };
+  Ok(
+    text
+      .lines()
+      .map(str::trim)
+      .filter(|line| !line.is_empty() && !line.starts_with('#'))
+      .map(str::to_string)
+      .collect(),
+  )
+}
+
+/// How many links `--batch` sends per request: the server's default limit.
+const BATCH_CHUNK: usize = 100;
+
+/// `--batch`: create `urls` a chunk per request, printing `url<TAB>short`
+/// for each one made and the reason on stderr for each one refused.
+fn shorten_batch(
+  target: &Target,
+  urls: &[String],
+  headers: &[(String, String)],
+  extras: &LinkExtras,
+) -> i32 {
+  let mut worst = EXIT_OK;
+  for chunk in urls.chunks(BATCH_CHUNK) {
+    let links: Vec<_> = chunk
+      .iter()
+      .map(|url| link_req(url, headers, extras))
+      .collect();
+    let body = serde_json::json!(lonk_core::types::BulkCreateReq { links });
+    let results: Vec<lonk_core::types::BulkResult> =
+      match call(target, "POST", "/api/links/bulk", Some(&body)) {
+        Ok(resp) => match resp.into_json() {
+          Ok(results) => results,
+          Err(e) => {
+            eprintln!("bad response: {e}");
+            return EXIT_NETWORK;
+          }
+        },
+        // A server from before bulk creation: one request per link.
+        Err(CallError::Status(404 | 405, _)) => {
+          for url in chunk {
+            match shorten_one(target, url, headers, extras) {
+              Ok(short) => println!("{url}\t{short}"),
+              Err((code, msg)) => {
+                eprintln!("{url}: {msg}");
+                worst = worst.max(code);
+              }
+            }
+          }
+          continue;
+        }
+        Err(e) => {
+          eprintln!("{}", e.message());
+          return EXIT_NETWORK;
+        }
+      };
+    if results.len() != chunk.len() {
+      eprintln!(
+        "bad response: {} results for {} links",
+        results.len(),
+        chunk.len()
+      );
+      return EXIT_NETWORK;
+    }
+    for (url, result) in chunk.iter().zip(results) {
+      match result {
+        lonk_core::types::BulkResult::Made(made) => match made_link(target, extras, *made) {
+          Ok(short) => println!("{url}\t{short}"),
+          Err((code, msg)) => {
+            eprintln!("{url}: {msg}");
+            worst = worst.max(code);
+          }
+        },
+        lonk_core::types::BulkResult::Refused { error, .. } => {
+          eprintln!("{url}: {error}");
+          worst = worst.max(EXIT_USAGE);
+        }
+      }
+    }
+  }
+  worst
+}
+
 fn run_shorten(cli: &Cli) -> i32 {
-  if cli.urls.is_empty() {
-    eprintln!("no URL given; usage: lonk [OPTIONS] <URL>...");
+  let from_file;
+  let urls: &[String] = match &cli.batch {
+    Some(path) => {
+      from_file = match read_batch(path) {
+        Ok(urls) => urls,
+        Err(e) => {
+          eprintln!("{e}");
+          return EXIT_USAGE;
+        }
+      };
+      &from_file
+    }
+    None => &cli.urls,
+  };
+  if urls.is_empty() {
+    match &cli.batch {
+      Some(path) => eprintln!("no URLs in {path}"),
+      None => eprintln!("no URL given; usage: lonk [OPTIONS] <URL>..."),
+    }
     return EXIT_USAGE;
   }
 
@@ -448,7 +559,7 @@ fn run_shorten(cli: &Cli) -> i32 {
   };
 
   if let Some(slug) = &cli.slug {
-    if cli.urls.len() != 1 {
+    if urls.len() != 1 {
       eprintln!("--slug names one link: give exactly one URL");
       return EXIT_USAGE;
     }
@@ -459,13 +570,13 @@ fn run_shorten(cli: &Cli) -> i32 {
   }
 
   // 2. local validation, fail fast before any network traffic
-  for url in &cli.urls {
+  for url in urls {
     if let Err(e) = lonk_core::validate_url(url) {
       eprintln!("{url}: {e}");
       return EXIT_USAGE;
     }
   }
-  if cli.qr_svg && cli.urls.len() != 1 {
+  if cli.qr_svg && urls.len() != 1 {
     eprintln!("--qr-svg requires exactly one URL");
     return EXIT_USAGE;
   }
@@ -589,8 +700,12 @@ fn run_shorten(cli: &Cli) -> i32 {
     max_total_pointers: asked_total.or(profile_total),
   };
 
+  if cli.batch.is_some() {
+    return shorten_batch(&target, urls, &headers, &extras);
+  }
+
   // 6. shorten in input order, fail fast
-  for (i, url) in cli.urls.iter().enumerate() {
+  for (i, url) in urls.iter().enumerate() {
     match shorten_one(&target, url, &headers, &extras) {
       Ok(short) => {
         if i > 0 && cli.qr {
@@ -868,25 +983,32 @@ struct LinkExtras {
 }
 
 /// POST one url; Ok(full short url), Err((exit code, message)).
+fn link_req(
+  url: &str,
+  headers: &[(String, String)],
+  extras: &LinkExtras,
+) -> lonk_core::types::CreateLinkReq {
+  lonk_core::types::CreateLinkReq {
+    url: url.to_string(),
+    slug: extras.slug.clone(),
+    headers: headers.to_vec(),
+    expires_in: extras.expires_in,
+    metadata: extras.metadata.clone(),
+    ref_param: extras.ref_param.clone(),
+    pointable: extras.pointable,
+    max_live_pointers: extras.max_live_pointers,
+    max_total_pointers: extras.max_total_pointers,
+  }
+}
+
 fn shorten_one(
   target: &Target,
   url: &str,
   headers: &[(String, String)],
   extras: &LinkExtras,
 ) -> Result<String, (i32, String)> {
-  let expires_in = extras.expires_in;
-  let body = serde_json::to_value(lonk_core::types::CreateLinkReq {
-    url: url.to_string(),
-    slug: extras.slug.clone(),
-    headers: headers.to_vec(),
-    expires_in,
-    metadata: extras.metadata.clone(),
-    ref_param: extras.ref_param.clone(),
-    pointable: extras.pointable,
-    max_live_pointers: extras.max_live_pointers,
-    max_total_pointers: extras.max_total_pointers,
-  })
-  .map_err(|e| (EXIT_USAGE, e.to_string()))?;
+  let body = serde_json::to_value(link_req(url, headers, extras))
+    .map_err(|e| (EXIT_USAGE, e.to_string()))?;
   let resp = call(target, "POST", "/api/links", Some(&body)).map_err(|e| match e {
     // The server's answer to the slug asked for: not allowed, or taken.
     CallError::Status(403 | 409, msg) if extras.slug.is_some() => (EXIT_USAGE, msg),
@@ -895,6 +1017,17 @@ fn shorten_one(
   let body: lonk_core::types::LinkResp = resp
     .into_json()
     .map_err(|e| (EXIT_NETWORK, format!("bad response: {e}")))?;
+  made_link(target, extras, body)
+}
+
+/// The full short url of a link the server says it made, unless the server
+/// was too old to do all that was asked of it.
+fn made_link(
+  target: &Target,
+  extras: &LinkExtras,
+  body: lonk_core::types::LinkResp,
+) -> Result<String, (i32, String)> {
+  let expires_in = extras.expires_in;
   let short = format!("{}{}", target.base, body.short_url);
   if extras.slug.as_ref().is_some_and(|asked| *asked != body.id) {
     return Err((

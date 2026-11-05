@@ -73,6 +73,13 @@ pub struct Cli {
   #[arg(long, value_name = "N|none", conflicts_with = "no_pointable")]
   pub max_total_pointers: Option<String>,
 
+  /// Shorten every URL in FILE (one per line; "-" reads stdin; blank lines
+  /// and lines starting with # are skipped), in as few requests as
+  /// possible. Prints "URL<TAB>SHORT" per link and carries on past URLs
+  /// the server refuses; the other options apply to every link
+  #[arg(long, value_name = "FILE", conflicts_with_all = ["qr", "qr_svg", "slug", "valid"])]
+  pub batch: Option<String>,
+
   /// Give the created link this slug instead of a generated one (exactly
   /// one URL; 3 to 64 letters, digits, '-' or '_'). The server decides who
   /// may: by default only admins

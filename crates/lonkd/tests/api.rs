@@ -537,3 +537,21 @@ fn with_auth_off_quotas_and_rates_do_not_apply() {
     assert_eq!(res.status(), Status::Created);
   }
 }
+
+#[test]
+fn bulk_create_works_with_auth_off() {
+  let client = client();
+  let res = client
+    .post("/api/links/bulk")
+    .header(ContentType::JSON)
+    .body(r#"{"links": [{"url": "https://example.com/a"}, {"url": "ftp://nope"}]}"#)
+    .dispatch();
+  assert_eq!(res.status(), Status::Ok);
+  let results: serde_json::Value = res.into_json().unwrap();
+  let id = results[0]["id"].as_str().unwrap();
+  assert_eq!(
+    client.get(format!("/{id}")).dispatch().status(),
+    Status::SeeOther
+  );
+  assert_eq!(results[1]["status"], 400);
+}

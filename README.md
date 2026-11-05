@@ -21,7 +21,8 @@ set `LONK_DB` to override the path.
 
 | Endpoint            | Description                                               |
 | ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs). Optional members: `expires_in`, `metadata`, `ref`, `pointable`, `max_live_pointers`, `max_total_pointers` (see below) |
+| `POST /api/links`   | `{"url": "https://…", "headers": [["Name","value"], …]}` → `201` with `{id, url, short_url, qr_url, headers}` (`headers` optional, max 16 pairs). Optional members: `slug`, `expires_in`, `metadata`, `ref`, `pointable`, `max_live_pointers`, `max_total_pointers` (see below) |
+| `POST /api/links/bulk` | `{"links": [<as above>, …]}` → `200` with one result per link: the created link, or `{status, error}` |
 | `POST /api/valid`   | `{"url": "…"}` → `200` with `{valid: true}` or `{valid: false, error}` |
 | `GET /<id>`         | `303` redirect to the original URL, carrying the link's custom response headers |
 | `GET /<id>/qr`      | SVG QR code for the short link                             |

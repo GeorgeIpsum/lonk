@@ -316,6 +316,18 @@ try {
   res = await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
   check('the enabled link redirects again', res.status === 303, `status ${res.status}`);
 
+  // Bulk create: each link stands alone, results come back in order.
+  res = await api(key, token, 'POST', '/api/links/bulk', {
+    links: [{ url: 'https://example.com/bulk-1' }, { url: 'not a url' }, { url: 'https://example.com/bulk-3' }],
+  });
+  const bulk = res.status === 200 ? await res.json() : [];
+  check('a bulk request creates what it can and reports the rest',
+    bulk.length === 3 && bulk[0].id && bulk[1].status === 400 && bulk[2].id, `status ${res.status}`);
+  for (const made of bulk.filter((r) => r.id)) {
+    res = await api(key, token, 'DELETE', `/api/links/${made.id}`);
+    check('a bulk-made link is the owner\'s to delete', res.status === 204, `status ${res.status}`);
+  }
+
   // Audit log: admins see who changed what; nothing a link carries is in it.
   res = await api(otherKey, otherTok, 'GET', `/api/audit?link=${tagged.id}`);
   const trail = res.status === 200 ? await res.json() : [];
