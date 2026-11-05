@@ -124,6 +124,12 @@ old short URL stays dead.
 digits, `-` or `_`. `LONK_CUSTOM_SLUGS` sets who may: `off`, `admin` (the
 default) or `user`.
 
+### Cleaning up expired links
+
+Expired links are kept until deleted. `LONK_PURGE_EXPIRED_AFTER=30d` makes
+the server delete them that long after expiry (hourly), and `lonkd purge
+[--dry-run] [--older-than 30d]` does it once by hand.
+
 ### Quotas and rate limits
 
 With auth on, `LONK_MAX_LINKS_PER_OWNER` caps how many unexpired links one

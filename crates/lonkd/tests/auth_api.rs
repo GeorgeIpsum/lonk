@@ -1904,3 +1904,91 @@ fn creating_links_too_fast_is_429_with_a_retry_after() {
     w.create(&admin(), DEAD_URL);
   }
 }
+
+fn expire(w: &World, id: &str, secs_ago: i64) {
+  rusqlite::Connection::open(&w.db_path)
+    .unwrap()
+    .execute(
+      "UPDATE links SET expires_at = CAST(strftime('%s', 'now') AS INTEGER) - ?2 WHERE id = ?1",
+      rusqlite::params![id, secs_ago],
+    )
+    .unwrap();
+}
+
+#[test]
+fn links_expired_long_enough_ago_are_purged_and_the_rest_are_kept() {
+  let w = world();
+  let expiring = r#"{"url": "https://example.com/x", "expires_in": 60}"#;
+  let new_one = |who: &Caller| {
+    create_body(&w, who, expiring)["id"]
+      .as_str()
+      .unwrap()
+      .to_string()
+  };
+  let (old, recent, off) = (new_one(&alice()), new_one(&alice()), new_one(&bob()));
+  let permanent = w.create(&alice(), DEAD_URL);
+  expire(&w, &old, 40 * 86_400);
+  expire(&w, &recent, 86_400);
+  expire(&w, &off, 40 * 86_400);
+  // Disabling is for keeping the record, so a disabled link is not purged.
+  assert_eq!(switch(&w, &bob(), &off, "disable"), Status::NoContent);
+
+  let db = Db::open(&w.db_path).unwrap();
+  lonkd::housekeep(&db, &lonkd::Settings::default());
+  assert_eq!(w.list(&admin(), "/api/links?all=true").len(), 4);
+  assert_eq!(
+    db.purge_expired(30 * 86_400, 500, true).unwrap(),
+    vec![old.clone()]
+  );
+  assert_eq!(w.list(&admin(), "/api/links?all=true").len(), 4);
+
+  let month = lonkd::Settings {
+    purge_expired_after: Some(30 * 86_400),
+    ..lonkd::Settings::default()
+  };
+  lonkd::housekeep(&db, &month);
+  let all = w.list(&admin(), "/api/links?all=true");
+  let mut left = ids(&all);
+  left.sort_unstable();
+  let mut expected = vec![recent.as_str(), off.as_str(), permanent.as_str()];
+  expected.sort_unstable();
+  assert_eq!(left, expected);
+
+  let purges = audit(&w, &admin(), "?action=link.purge");
+  assert_eq!(purges.len(), 1);
+  assert_eq!(purges[0]["actor_sub"], "lonkd");
+  assert_eq!(purges[0]["detail"]["count"], 1);
+  assert!(purges[0].get("link_id").is_none());
+  // Nothing more to do: no second entry.
+  lonkd::housekeep(&db, &month);
+  assert_eq!(audit(&w, &admin(), "?action=link.purge").len(), 1);
+}
+
+#[test]
+fn purging_an_expired_original_leaves_its_pointers_and_their_limits() {
+  let w = world();
+  let original = create_body(
+    &w,
+    &alice(),
+    r#"{"url": "https://example.com/l", "pointable": true, "expires_in": 60,
+        "max_total_pointers": 1}"#,
+  );
+  let original = original["id"].as_str().unwrap();
+  let (status, pointer) = point(&w, &admin(), original, "{}");
+  assert_eq!(status, Status::Created);
+  let pointer = pointer["id"].as_str().unwrap();
+  expire(&w, original, 40 * 86_400);
+
+  let db = Db::open(&w.db_path).unwrap();
+  assert_eq!(
+    db.purge_expired(30 * 86_400, 500, false).unwrap(),
+    vec![original.to_string()]
+  );
+  assert_eq!(followed(&w, pointer).0, Status::SeeOther);
+  // The family outlives its original: the limit still holds through the
+  // pointer, and the original's slug is not given out again.
+  let (status, _) = point(&w, &admin(), pointer, "{}");
+  assert_eq!(status, Status::Conflict);
+  let reuse = format!(r#"{{"url": "https://example.com/n", "slug": "{original}"}}"#);
+  assert_eq!(create_status(&w, &admin(), &reuse).0, Status::Conflict);
+}
