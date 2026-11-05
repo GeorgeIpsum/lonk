@@ -1809,3 +1809,98 @@ fn old_audit_entries_are_trimmed_when_the_server_says_so() {
   lonkd::housekeep(&db, &month);
   assert_eq!(audit(&w, &admin(), "").len(), 1);
 }
+
+#[test]
+fn an_owner_cannot_have_more_unexpired_links_than_the_server_allows() {
+  let w = world_with(lonkd::Settings {
+    max_links_per_owner: Some(2),
+    ..lonkd::Settings::default()
+  });
+  let whoami = |who: &Caller| -> Value {
+    w.send(who, Method::Get, "/api/whoami", None)
+      .into_json()
+      .unwrap()
+  };
+  let first = w.create(&alice(), DEAD_URL);
+  let expiring = create_body(
+    &w,
+    &alice(),
+    r#"{"url": "https://example.com/x", "expires_in": 60}"#,
+  );
+  assert_eq!(whoami(&alice())["quota"]["used"], 2);
+  assert_eq!(whoami(&alice())["quota"]["max"], 2);
+
+  let (status, refused) = create_status(&w, &alice(), r#"{"url": "https://example.com/3"}"#);
+  assert_eq!(status, Status::Conflict);
+  assert!(refused["error"]
+    .as_str()
+    .unwrap()
+    .contains("limit of 2 links"));
+  assert_eq!(w.list(&alice(), "/api/links").len(), 2);
+  // It is per owner, and admins have none.
+  w.create(&bob(), DEAD_URL);
+  for _ in 0..3 {
+    w.create(&admin(), DEAD_URL);
+  }
+  assert!(whoami(&admin()).get("quota").is_none());
+
+  // An expired link no longer counts, and neither does a deleted one.
+  rusqlite::Connection::open(&w.db_path)
+    .unwrap()
+    .execute(
+      "UPDATE links SET expires_at = 1 WHERE id = ?1",
+      [expiring["id"].as_str().unwrap()],
+    )
+    .unwrap();
+  assert_eq!(whoami(&alice())["quota"]["used"], 1);
+  w.create(&alice(), DEAD_URL);
+  let gone = w.send(
+    &alice(),
+    Method::Delete,
+    &format!("/api/links/{first}"),
+    None,
+  );
+  assert_eq!(gone.status(), Status::NoContent);
+  w.create(&alice(), DEAD_URL);
+  assert!(whoami(&reader()).get("quota").is_none());
+}
+
+#[test]
+fn creating_links_too_fast_is_429_with_a_retry_after() {
+  let w = world_with(lonkd::Settings {
+    create_rate: Some(lonkd::rate::Rate {
+      count: 2,
+      per_secs: 3600,
+    }),
+    ..lonkd::Settings::default()
+  });
+  w.create(&alice(), DEAD_URL);
+  // A request refused as invalid does not use up the rate.
+  assert_eq!(
+    create_status(&w, &alice(), r#"{"url": "not a url"}"#).0,
+    Status::BadRequest
+  );
+  w.create(&alice(), DEAD_URL);
+  let res = w.send(
+    &alice(),
+    Method::Post,
+    "/api/links",
+    Some(r#"{"url": "https://example.com/3"}"#),
+  );
+  assert_eq!(res.status(), Status::TooManyRequests);
+  let wait: u64 = res
+    .headers()
+    .get_one("Retry-After")
+    .unwrap()
+    .parse()
+    .unwrap();
+  assert!((1..=1800).contains(&wait), "{wait}");
+  let body: Value = res.into_json().unwrap();
+  assert!(body["error"].as_str().unwrap().contains("too fast"));
+  assert_eq!(w.list(&alice(), "/api/links").len(), 2);
+  // Per owner, and not for admins.
+  w.create(&bob(), DEAD_URL);
+  for _ in 0..4 {
+    w.create(&admin(), DEAD_URL);
+  }
+}

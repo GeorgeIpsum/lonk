@@ -240,6 +240,16 @@ pub struct Whoami {
   /// The caller may choose the slug of a link they create.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub custom_slugs: bool,
+  /// How many links the caller may have, if the server limits that for them.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub quota: Option<Quota>,
+}
+
+/// A caller's unexpired links against the most they may have.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Quota {
+  pub used: u64,
+  pub max: u32,
 }
 
 /// `GET /api/links/<id>`: a list row plus the link's metadata.

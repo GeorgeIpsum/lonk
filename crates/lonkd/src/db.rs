@@ -211,6 +211,16 @@ pub struct Extras<'a> {
   pub max_total_pointers: Option<u16>,
 }
 
+/// What became of an attempt to create a link.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Created {
+  Made,
+  /// The slug is in use; try another.
+  IdTaken,
+  /// The owner already has as many unexpired links as they may.
+  OverQuota,
+}
+
 /// What became of an attempt to create a pointer.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pointed {
@@ -284,8 +294,30 @@ impl Db {
     owner: Option<Owner<'_>>,
     extras: Extras<'_>,
   ) -> rusqlite::Result<bool> {
+    self
+      .insert_within(id, url, headers_json, owner, extras, None)
+      .map(|made| made == Created::Made)
+  }
+
+  /// `insert_with`, refused if the owner already has `quota` unexpired
+  /// links. Counting and inserting are one transaction, so two requests
+  /// cannot both take the last place.
+  pub fn insert_within(
+    &self,
+    id: &str,
+    url: &str,
+    headers_json: &str,
+    owner: Option<Owner<'_>>,
+    extras: Extras<'_>,
+    quota: Option<u32>,
+  ) -> rusqlite::Result<Created> {
     let mut conn = self.0.lock().unwrap();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let (Some(owner), Some(quota)) = (owner, quota) {
+      if owned(&tx, owner.sub)? >= u64::from(quota) {
+        return Ok(Created::OverQuota);
+      }
+    }
     // A slug that still names a family of pointers is not given out again,
     // even after the original it named is deleted.
     let n = tx.execute(
@@ -308,11 +340,17 @@ impl Db {
         extras.max_total_pointers
       ],
     )?;
-    if n == 1 {
-      record(&tx, owner, "link.create", Some(id), None)?;
+    if n != 1 {
+      return Ok(Created::IdTaken);
     }
+    record(&tx, owner, "link.create", Some(id), None)?;
     tx.commit()?;
-    Ok(n == 1)
+    Ok(Created::Made)
+  }
+
+  /// How many unexpired links `sub` owns: what a quota counts.
+  pub fn owned_links(&self, sub: &str) -> rusqlite::Result<u64> {
+    owned(&self.0.lock().unwrap(), sub)
   }
 
   /// Create `id` as a pointer to `target`: a copy of everything the target
@@ -664,6 +702,19 @@ impl Db {
       )
       .optional()
   }
+}
+
+fn owned(conn: &Connection, sub: &str) -> rusqlite::Result<u64> {
+  conn
+    .query_row(
+      concat!(
+        "SELECT COUNT(*) FROM links WHERE owner_sub = ?1 AND ",
+        live!(2)
+      ),
+      rusqlite::params![sub, now()],
+      |row| row.get::<_, i64>(0),
+    )
+    .map(|n| n as u64)
 }
 
 /// What an audit entry says when the actor acted on a link that is not

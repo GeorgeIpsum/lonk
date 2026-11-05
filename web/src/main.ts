@@ -53,6 +53,8 @@ let client = createClient();
 let roles: string[] = [];
 // Whether the server lets this person choose a link's slug.
 let customSlugs = false;
+// The person's links against the most they may have, if the server limits it.
+let quota: { used: number; max: number } | undefined;
 const isAdmin = () => roles.includes('lonk-admin');
 const isReader = () => roles.includes('lonk-reader');
 const canCreate = () => isAdmin() || roles.includes('lonk-user');
@@ -72,7 +74,8 @@ function renderAccount() {
   // look a link up).
   const creator = user === null || canCreate();
   const label = isAdmin() ? ' (admin)' : !creator && isReader() ? ' (read-only)' : '';
-  who.textContent = user ? `Signed in as ${user}${label}` : 'Sign in to create links.';
+  const room = quota ? `, ${quota.used} of ${quota.max} links used` : '';
+  who.textContent = user ? `Signed in as ${user}${label}${room}` : 'Sign in to create links.';
   signIn.hidden = user !== null;
   signOut.hidden = user === null;
   submit.disabled = user === null;
@@ -478,11 +481,13 @@ loadActivity.addEventListener('click', async () => {
 async function loadRoles() {
   roles = [];
   customSlugs = false;
+  quota = undefined;
   if (!auth?.user()) return;
   try {
     const me = await client.whoami();
     roles = me.roles;
     customSlugs = me.custom_slugs === true;
+    quota = me.quota;
   } catch (err) {
     if (sessionEnded(err)) return;
     // A server from before roles were reported: everyone signed in creates.

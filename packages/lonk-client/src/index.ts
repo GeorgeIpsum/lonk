@@ -145,6 +145,12 @@ export interface Whoami {
   roles: string[];
   /** Present and `true` if the caller may choose the slug of a link they create. */
   custom_slugs?: boolean;
+  /**
+   * The caller's unexpired links against the most they may have. Absent if
+   * the server sets no limit, and for admins, who have none. Creating a
+   * link at the limit rejects with status 409.
+   */
+  quota?: { used: number; max: number };
 }
 
 /** One link as `getLink` returns it: a list row plus its metadata. */

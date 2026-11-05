@@ -1,4 +1,5 @@
 pub mod db;
+pub mod rate;
 pub mod routes;
 pub mod web_assets;
 
@@ -24,6 +25,12 @@ pub struct Settings {
   /// Audit entries older than this many days are dropped. `None` keeps
   /// them all.
   pub audit_retention_days: Option<u32>,
+  /// The most unexpired links one owner may have. `None` is no limit.
+  /// Admins are exempt, and with auth off there are no owners.
+  pub max_links_per_owner: Option<u32>,
+  /// How fast one owner may create links. `None` is no limit. Admins are
+  /// exempt, and with auth off nothing is limited.
+  pub create_rate: Option<rate::Rate>,
 }
 
 /// Who may choose the slug of a link they create, instead of getting a
@@ -59,6 +66,8 @@ impl Default for Settings {
       max_total_pointers_default: None,
       custom_slugs: SlugPolicy::default(),
       audit_retention_days: None,
+      max_links_per_owner: None,
+      create_rate: None,
     }
   }
 }
@@ -109,6 +118,20 @@ impl Settings {
           ))
         }
       };
+    }
+    if let Some(raw) = get("LONK_MAX_LINKS_PER_OWNER").filter(|raw| !raw.trim().is_empty()) {
+      settings.max_links_per_owner = match raw.trim().parse::<u32>() {
+        Ok(n) if n >= 1 => Some(n),
+        _ => {
+          return Err(format!(
+            "LONK_MAX_LINKS_PER_OWNER must be a whole number, 1 or more (got {raw:?})"
+          ))
+        }
+      };
+    }
+    if let Some(raw) = get("LONK_CREATE_RATE").filter(|raw| !raw.trim().is_empty()) {
+      settings.create_rate =
+        Some(rate::Rate::parse(&raw).map_err(|e| format!("LONK_CREATE_RATE: {e}"))?);
     }
     if let Some(raw) = get("LONK_AUDIT_RETENTION_DAYS").filter(|raw| !raw.trim().is_empty()) {
       settings.audit_retention_days = match raw.trim().parse::<u32>() {
@@ -192,6 +215,7 @@ pub fn rocket_app_with(
     .attach(housekeeping(db.clone(), settings.clone()))
     .manage(db)
     .manage(Auth(auth))
+    .manage(rate::Limiter::new(settings.create_rate))
     .manage(settings)
     .manage(web_assets::web_source_from_env())
     .mount(
@@ -294,6 +318,23 @@ mod tests {
       assert_eq!(settings.custom_slugs, policy);
     }
     assert!(from(&[("LONK_CUSTOM_SLUGS", "everyone")]).is_err());
+    let limited = from(&[
+      ("LONK_MAX_LINKS_PER_OWNER", "100"),
+      ("LONK_CREATE_RATE", "30/min"),
+    ])
+    .unwrap();
+    assert_eq!(limited.max_links_per_owner, Some(100));
+    assert_eq!(
+      limited.create_rate,
+      Some(crate::rate::Rate {
+        count: 30,
+        per_secs: 60
+      })
+    );
+    assert!(from(&[("LONK_MAX_LINKS_PER_OWNER", "0")]).is_err());
+    assert!(from(&[("LONK_CREATE_RATE", "fast")])
+      .unwrap_err()
+      .contains("LONK_CREATE_RATE"));
     assert_eq!(Settings::default().audit_retention_days, None);
     let kept = from(&[("LONK_AUDIT_RETENTION_DAYS", "90")]).unwrap();
     assert_eq!(kept.audit_retention_days, Some(90));

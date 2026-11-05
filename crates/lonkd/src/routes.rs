@@ -8,7 +8,8 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, AuditFilter, Db, Extras, ListFilter, Owner, Pointed};
+use crate::db::{gen_slug, AuditFilter, Created, Db, Extras, ListFilter, Owner, Pointed};
+use crate::rate::Limiter;
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
 use lonk_core::types::{
@@ -29,6 +30,8 @@ pub struct ApiError {
   status: Status,
   error: String,
   challenge: Option<String>,
+  /// Seconds, for a `Retry-After` header.
+  retry_after: Option<u64>,
 }
 
 impl<'r> rocket::response::Responder<'r, 'static> for ApiError {
@@ -37,6 +40,9 @@ impl<'r> rocket::response::Responder<'r, 'static> for ApiError {
     res.set_status(self.status);
     if let Some(challenge) = self.challenge {
       res.set_raw_header("WWW-Authenticate", challenge);
+    }
+    if let Some(secs) = self.retry_after {
+      res.set_raw_header("Retry-After", secs.to_string());
     }
     Ok(res)
   }
@@ -47,6 +53,7 @@ pub fn api_error(status: Status, msg: &str) -> ApiError {
     status,
     error: msg.to_string(),
     challenge: None,
+    retry_after: None,
   }
 }
 
@@ -61,6 +68,7 @@ fn admit(gate: Gate, auth: &Auth) -> Result<Access, ApiError> {
       .config()
       .and_then(|cfg| e.challenge(&cfg.metadata_url())),
     error: e.description,
+    retry_after: None,
   })
 }
 
@@ -96,6 +104,7 @@ pub fn create_link(
   db: &State<Db>,
   auth: &State<Auth>,
   settings: &State<Settings>,
+  limiter: &State<Limiter>,
   gate: Gate,
   body: Json<CreateLinkReq>,
 ) -> Result<status::Created<Json<LinkResp>>, ApiError> {
@@ -189,15 +198,26 @@ pub fn create_link(
     max_live_pointers,
     max_total_pointers,
   };
+  // Admins are not limited; neither is anyone with auth off, where there
+  // is no caller to count against. This comes after validation, so a
+  // request refused as invalid uses up none of the caller's rate.
+  let limited = owner.filter(|_| admin == Some(false));
+  if let Some(owner) = limited {
+    limiter.take(owner.sub).map_err(too_fast)?;
+  }
+  let quota = limited.and(settings.max_links_per_owner);
   // A generated slug is drawn independently of anything in the request. A
   // chosen one gets a single try: taken is the caller's answer.
   let tries = if body.slug.is_some() { 1 } else { 8 };
   for _ in 0..tries {
     let id = body.slug.clone().unwrap_or_else(|| gen_slug(7));
-    if db
-      .insert_with(&id, parsed.as_str(), &headers_json, owner, extras)
-      .map_err(db_error)?
-    {
+    let made = db
+      .insert_within(&id, parsed.as_str(), &headers_json, owner, extras, quota)
+      .map_err(db_error)?;
+    if made == Created::OverQuota {
+      return Err(over_quota(quota.unwrap_or(0)));
+    }
+    if made == Created::Made {
       let resp = LinkResp {
         metadata: metadata_json
           .as_deref()
@@ -224,6 +244,25 @@ pub fn create_link(
     Status::InternalServerError,
     "could not allocate a unique id",
   ))
+}
+
+fn too_fast(wait_secs: u64) -> ApiError {
+  ApiError {
+    retry_after: Some(wait_secs),
+    ..api_error(
+      Status::TooManyRequests,
+      &format!("you are creating links too fast; try again in {wait_secs}s"),
+    )
+  }
+}
+
+fn over_quota(max: u32) -> ApiError {
+  api_error(
+    Status::Conflict,
+    &format!(
+      "you have reached this server's limit of {max} links; delete some, or wait for some to expire"
+    ),
+  )
 }
 
 fn slug_taken() -> ApiError {
@@ -708,6 +747,7 @@ pub fn create_pointer(
 /// Not available while auth is off.
 #[rocket::get("/api/whoami")]
 pub fn whoami(
+  db: &State<Db>,
   auth: &State<Auth>,
   settings: &State<Settings>,
   gate: Result<ReadAccess, AuthError>,
@@ -720,7 +760,16 @@ pub fn whoami(
     lonkd_auth::ROLE_ADMIN,
     lonkd_auth::ROLE_READER,
   ];
+  // Only for callers the quota applies to: admins have none.
+  let quota = match settings.max_links_per_owner {
+    Some(max) if who.can_manage() && !who.is_admin() => Some(lonk_core::types::Quota {
+      used: db.owned_links(&who.sub).map_err(db_error)?,
+      max,
+    }),
+    _ => None,
+  };
   Ok(NoStore(Json(Whoami {
+    quota,
     custom_slugs: who.can_manage() && settings.custom_slugs.allows(Some(who.is_admin())),
     roles: lonk_roles
       .iter()
