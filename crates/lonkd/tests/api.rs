@@ -555,3 +555,24 @@ fn bulk_create_works_with_auth_off() {
   );
   assert_eq!(results[1]["status"], 400);
 }
+
+#[test]
+fn features_tell_a_page_whether_anyone_may_choose_slugs() {
+  let default = client();
+  let body: serde_json::Value = default.get("/api/features").dispatch().into_json().unwrap();
+  assert_eq!(
+    body,
+    serde_json::json!({"auth": false, "custom_slugs": false})
+  );
+
+  let settings = lonkd::Settings {
+    custom_slugs: lonkd::SlugPolicy::User,
+    ..lonkd::Settings::default()
+  };
+  let open = Client::tracked(lonkd::rocket_app_with(":memory:", None, settings)).unwrap();
+  let body: serde_json::Value = open.get("/api/features").dispatch().into_json().unwrap();
+  assert_eq!(
+    body,
+    serde_json::json!({"auth": false, "custom_slugs": true})
+  );
+}

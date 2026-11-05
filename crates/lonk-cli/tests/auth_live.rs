@@ -21,6 +21,7 @@ const PORT_METADATA: u16 = 8926;
 const PORT_POINTERS: u16 = 8927;
 const PORT_LIMITS: u16 = 8928;
 const PORT_MORE: u16 = 8929;
+const PORT_SMALL_BULK: u16 = 8930;
 
 struct ServerGuard(Child);
 
@@ -51,7 +52,17 @@ fn lonkd_bin() -> std::path::PathBuf {
 }
 
 fn start_lonkd(dbdir: &std::path::Path, port: u16, issuer: Option<&str>) -> ServerGuard {
+  start_lonkd_with(dbdir, port, issuer, &[])
+}
+
+fn start_lonkd_with(
+  dbdir: &std::path::Path,
+  port: u16,
+  issuer: Option<&str>,
+  env: &[(&str, &str)],
+) -> ServerGuard {
   let mut cmd = Command::new(lonkd_bin());
+  cmd.envs(env.iter().copied());
   cmd
     .env("LONK_DB", dbdir.join(format!("live-{port}.db")))
     .env("ROCKET_ADDRESS", "127.0.0.1")
@@ -1111,4 +1122,23 @@ fn slugs_disabling_the_audit_log_and_batches_from_the_cli() {
     .lines()
     .all(|line| line.split('\t').nth(2) == Some(slug)));
   assert_eq!(ops.ok(&["audit", "--limit", "1"]).lines().count(), 1);
+}
+
+#[test]
+fn a_batch_larger_than_the_server_takes_at_once_is_split() {
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd_with(tmp.path(), PORT_SMALL_BULK, None, &[("LONK_BULK_MAX", "2")]);
+  let base = base(PORT_SMALL_BULK);
+  let cli = Cli::new();
+  cli.ok(&["setup", &base]);
+  let file = tmp.path().join("urls.txt");
+  let urls: Vec<String> = (0..5).map(|n| format!("https://example.com/{n}")).collect();
+  std::fs::write(&file, urls.join("\n")).unwrap();
+  let out = cli.ok(&["--batch", file.to_str().unwrap()]);
+  let made: Vec<&str> = out
+    .lines()
+    .map(|line| line.split_once('\t').unwrap().0)
+    .collect();
+  // Every link, and in the order given.
+  assert_eq!(made, urls);
 }

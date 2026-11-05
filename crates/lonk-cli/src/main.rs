@@ -466,7 +466,9 @@ fn shorten_batch(
   extras: &LinkExtras,
 ) -> i32 {
   let mut worst = EXIT_OK;
-  for chunk in urls.chunks(BATCH_CHUNK) {
+  // In order; a chunk the server finds too large is split and tried again.
+  let mut pending: Vec<&[String]> = urls.chunks(BATCH_CHUNK).rev().collect();
+  while let Some(chunk) = pending.pop() {
     let links: Vec<_> = chunk
       .iter()
       .map(|url| link_req(url, headers, extras))
@@ -481,8 +483,17 @@ fn shorten_batch(
             return EXIT_NETWORK;
           }
         },
-        // A server from before bulk creation: one request per link.
-        Err(CallError::Status(404 | 405, _)) => {
+        // More links than the server takes at once (its limit may be
+        // below ours), or too many bytes: halve the chunk.
+        Err(CallError::Status(413, _)) if chunk.len() > 1 => {
+          let (first, rest) = chunk.split_at(chunk.len() / 2);
+          pending.push(rest);
+          pending.push(first);
+          continue;
+        }
+        // A server from before bulk creation, or a single link that is
+        // still too much for a bulk request: one request per link.
+        Err(CallError::Status(404 | 405 | 413, _)) => {
           for url in chunk {
             match shorten_one(target, url, headers, extras) {
               Ok(short) => println!("{url}\t{short}"),

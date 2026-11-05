@@ -122,7 +122,10 @@ particular one:
 - **Who may.** Set by [`LONK_CUSTOM_SLUGS`](#environment-variables): by
   default only admins. Anyone else gets `403`, and no link is made.
   [`GET /api/whoami`](auth.md#what-each-role-sees-in-the-web-ui) reports
-  `"custom_slugs": true` to callers who may.
+  `"custom_slugs": true` to callers who may. With authentication off
+  there is no `whoami`; `GET /api/features` answers
+  `{"auth": false, "custom_slugs": true}` when everyone may, which is how
+  the web UI knows to show the field.
 - **What is allowed.** 3 to 64 characters from `A-Z a-z 0-9 - _`. Slugs
   are case-sensitive, like generated ones: `Sale` and `sale` are two
   links. `api`, `assets`, `index`, `qr` and `status` are reserved in any
@@ -164,6 +167,8 @@ then purges at startup and once an hour.
 
   It works on the database file (`LONK_DB`), needs no token, and is safe
   to run while the server is up. Run the dry run first on an old database.
+  With a [webhook](#webhooks) configured in its environment it queues a
+  `link.purged` event per link, which the running server delivers.
 
 #### Quotas and rate limits
 
@@ -671,9 +676,11 @@ Lonk-Signature: t=1793957470,v1=5f8b…
   its change, then sent within a few seconds, in order. Any `2xx` answer
   accepts it. Anything else (or no answer within 5 seconds) is retried
   after 30 seconds, 2 minutes, 10 minutes and then hourly, for 24 hours,
-  after which it is dropped and logged. Redirects are not followed.
+  after which it is dropped and logged. An event older than that is never
+  sent, even if it was never tried. Redirects are not followed.
 - **Duplicates and order.** A retry repeats the same `Lonk-Delivery`
-  number, so a receiver can ignore one it has already handled. A failing
+  number, so a receiver can ignore one it has already handled. Numbers
+  are never reused for another event. A failing
   event does not hold up later ones, so do not rely on strict order after
   a failure.
 - **`link.expired` is late.** Expiry is noticed by an hourly check, so the

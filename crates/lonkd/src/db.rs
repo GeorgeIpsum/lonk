@@ -44,7 +44,7 @@ pub enum ListFilter<'a> {
 }
 
 /// The `PRAGMA user_version` of a fully migrated database.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 /// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -170,6 +170,43 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        UPDATE links SET expiry_announced = 1
          WHERE expires_at IS NOT NULL AND expires_at <= CAST(strftime('%s', 'now') AS INTEGER);
        PRAGMA user_version = 9;
+       COMMIT;",
+    )?;
+  }
+  if version < 10 {
+    // 10: ids of audit entries and webhook deliveries are never reused.
+    // Without AUTOINCREMENT SQLite hands out the largest id present plus
+    // one, so once retention (or a drained queue) emptied a table its ids
+    // started again: paging by audit id went wrong, and receivers that
+    // deduplicate on the delivery id dropped real events.
+    conn.execute_batch(
+      "BEGIN;
+       CREATE TABLE audit_new (
+         id           INTEGER PRIMARY KEY AUTOINCREMENT,
+         at           INTEGER NOT NULL,
+         actor_sub    TEXT NOT NULL,
+         actor_client TEXT NOT NULL,
+         action       TEXT NOT NULL,
+         link_id      TEXT,
+         detail       TEXT
+       );
+       INSERT INTO audit_new SELECT id, at, actor_sub, actor_client, action, link_id, detail FROM audit;
+       DROP TABLE audit;
+       ALTER TABLE audit_new RENAME TO audit;
+       CREATE INDEX audit_link ON audit(link_id);
+       CREATE TABLE webhook_outbox_new (
+         id          INTEGER PRIMARY KEY AUTOINCREMENT,
+         event       TEXT NOT NULL,
+         body        TEXT NOT NULL,
+         attempts    INTEGER NOT NULL DEFAULT 0,
+         next_try_at INTEGER NOT NULL,
+         created_at  INTEGER NOT NULL
+       );
+       INSERT INTO webhook_outbox_new
+         SELECT id, event, body, attempts, next_try_at, created_at FROM webhook_outbox;
+       DROP TABLE webhook_outbox;
+       ALTER TABLE webhook_outbox_new RENAME TO webhook_outbox;
+       PRAGMA user_version = 10;
        COMMIT;",
     )?;
   }
@@ -321,6 +358,16 @@ pub enum Created {
   IdTaken,
   /// The owner already has as many unexpired links as they may.
   OverQuota,
+}
+
+/// What became of an attempt to disable or enable a link.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Switched {
+  Changed,
+  /// It was already so, or there is no such link.
+  Unchanged,
+  /// An admin disabled it, and the caller is not one.
+  Held,
 }
 
 /// What became of an attempt to create a pointer.
@@ -624,17 +671,42 @@ impl Db {
     rows.collect()
   }
 
-  /// Switch a link off (`on` false) or back on. Returns whether that
-  /// changed anything: disabling a disabled link keeps the first record of
-  /// when and by whom, and enabling an enabled one does nothing.
+  /// Switch a link off (`on` false) or back on, with an admin's say.
+  /// Returns whether that changed anything: disabling a disabled link keeps
+  /// the first record of when and by whom, and enabling an enabled one does
+  /// nothing.
   pub fn set_disabled(&self, id: &str, on: bool, actor: Owner<'_>) -> rusqlite::Result<bool> {
+    self
+      .switch(id, on, actor, true)
+      .map(|done| done == Switched::Changed)
+  }
+
+  /// `set_disabled` for a caller who may not be an admin. The check that
+  /// an owner is not undoing an admin's disable and the change itself are
+  /// one transaction, so an admin disabling the link at the same moment
+  /// cannot slip in between them.
+  pub fn switch(
+    &self,
+    id: &str,
+    on: bool,
+    actor: Owner<'_>,
+    admin: bool,
+  ) -> rusqlite::Result<Switched> {
     let mut conn = self.0.lock().unwrap();
-    let tx = conn.transaction()?;
-    let owner: Option<Option<String>> = tx
-      .query_row("SELECT owner_sub FROM links WHERE id = ?1", [id], |row| {
-        row.get(0)
-      })
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let found: Option<(Option<String>, Option<String>, bool)> = tx
+      .query_row(
+        "SELECT owner_sub, disabled_by, disabled_at IS NOT NULL FROM links WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+      )
       .optional()?;
+    let Some((owner, disabled_by, disabled)) = found else {
+      return Ok(Switched::Unchanged);
+    };
+    if on && disabled && !admin && disabled_by != owner {
+      return Ok(Switched::Held);
+    }
     let n = if on {
       tx.execute(
         "UPDATE links SET disabled_at = NULL, disabled_by = NULL
@@ -650,18 +722,16 @@ impl Db {
     };
     if n == 1 {
       let action = if on { "link.enable" } else { "link.disable" };
-      record(
-        &tx,
-        Some(actor),
-        action,
-        Some(id),
-        others(owner.flatten(), actor),
-      )?;
+      record(&tx, Some(actor), action, Some(id), others(owner, actor))?;
       let event = if on { "link.enabled" } else { "link.disabled" };
       announce(&tx, event, snapshot(&tx, &self.1, id)?, Some(actor))?;
     }
     tx.commit()?;
-    Ok(n == 1)
+    Ok(if n == 1 {
+      Switched::Changed
+    } else {
+      Switched::Unchanged
+    })
   }
 
   /// `delete`, recorded as done by `actor`.
@@ -874,6 +944,28 @@ impl Db {
       .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
       .map_err(fail)?;
     let mut done = Imported::default();
+    // The slugs this database uses before anything is added: as links, and
+    // as the roots of pointer families. Decided up front, so what the
+    // import itself adds is never mistaken for a conflict.
+    let mut in_use = std::collections::HashSet::new();
+    for row in rows.iter().filter(|row| row["type"] == "link") {
+      for slug in [row["id"].as_str(), row["points_to"].as_str()]
+        .into_iter()
+        .flatten()
+      {
+        let taken: bool = tx
+          .query_row(
+            "SELECT EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)
+                 OR EXISTS (SELECT 1 FROM pointer_families WHERE root = ?1)",
+            [slug],
+            |r| r.get(0),
+          )
+          .map_err(fail)?;
+        if taken {
+          in_use.insert(slug.to_string());
+        }
+      }
+    }
     for (n, row) in rows.iter().enumerate() {
       let at = |why: &str| format!("record {}: {why}", n + 1);
       match row["type"].as_str() {
@@ -896,21 +988,19 @@ impl Db {
           if !row["created_at"].is_string() || !row["headers"].is_array() {
             return Err(at(&format!("{id}: created_at or headers is missing")));
           }
-          let taken: bool = tx
-            .query_row(
-              "SELECT EXISTS (SELECT 1 FROM links WHERE id = ?1)
-                   OR EXISTS (SELECT 1 FROM pointer_families WHERE root = ?1)",
-              [id],
-              |r| r.get(0),
-            )
-            .map_err(fail)?;
-          if taken && skip {
+          // Its own slug, or the slug of the family it would join: a
+          // pointer must not be counted with pointers that are not its kin.
+          let clash = [Some(id), row["points_to"].as_str()]
+            .into_iter()
+            .flatten()
+            .find(|slug| in_use.contains(*slug));
+          if clash.is_some() && skip {
             done.skipped += 1;
             continue;
           }
-          if taken {
+          if let Some(slug) = clash {
             return Err(at(&format!(
-              "the slug {id} is already in use here (--on-conflict skip leaves such links out)"
+              "{id}: the slug {slug} is already in use here (--on-conflict skip leaves such links out)"
             )));
           }
           let values: Vec<rusqlite::types::Value> = EXPORT_COLUMNS
@@ -953,12 +1043,14 @@ impl Db {
             .ok_or_else(|| at("a family without a count"))?;
           // Kept only if a member came with it; a skipped family's count
           // stays whatever this database already has.
-          tx.execute(
-            "INSERT OR IGNORE INTO pointer_families (root, made)
-             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
-            rusqlite::params![root, made],
-          )
-          .map_err(fail)?;
+          if !in_use.contains(root) {
+            tx.execute(
+              "INSERT OR IGNORE INTO pointer_families (root, made)
+               SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
+              rusqlite::params![root, made],
+            )
+            .map_err(fail)?;
+          }
         }
         _ => return Err(at("neither a link nor a family")),
       }

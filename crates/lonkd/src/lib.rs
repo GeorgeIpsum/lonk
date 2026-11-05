@@ -319,6 +319,7 @@ pub fn rocket_app_with(
         routes::get_link,
         routes::create_pointer,
         routes::whoami,
+        routes::features,
         routes::auth_metadata,
         routes::follow_link,
         routes::peek_link,

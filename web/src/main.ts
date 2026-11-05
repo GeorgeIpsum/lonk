@@ -348,6 +348,12 @@ async function refreshLinks() {
     : 'You have not created any links yet.';
   try {
     renderLinks(await client.listLinks(everyone ? { all: true } : {}));
+    // The list is redrawn after every create and delete, which is exactly
+    // when the number of links used changes.
+    if (quota) {
+      quota = (await client.whoami()).quota;
+      renderAccount();
+    }
   } catch (err) {
     if (!sessionEnded(err)) showError(err);
   }
@@ -509,7 +515,13 @@ signOut.addEventListener('click', () => {
 
 async function start() {
   const meta = await client.authMetadata().catch(() => null);
-  if (!meta) return;
+  if (!meta) {
+    // Auth off: nobody to ask about, so ask what anyone may do.
+    customSlugs = (await client.features().catch(() => ({}) as { custom_slugs?: boolean }))
+      .custom_slugs === true;
+    slugInput.hidden = !customSlugs;
+    return;
+  }
   try {
     auth = await startAuth(meta);
   } catch (err) {

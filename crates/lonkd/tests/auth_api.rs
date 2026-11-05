@@ -2089,3 +2089,68 @@ fn a_bulk_request_counts_each_link_against_the_quota_and_the_rate() {
   assert_eq!(results[1]["status"], 429);
   assert_eq!(results[2]["status"], 429);
 }
+
+#[test]
+fn an_owner_cannot_enable_past_an_admins_hold_at_the_database_either() {
+  use lonkd::db::{Owner, Switched};
+  let w = world();
+  let id = w.create(&alice(), DEAD_URL);
+  let db = Db::open(&w.db_path).unwrap();
+  let owner = Owner {
+    sub: "sub-alice",
+    client: "machine-a",
+  };
+  let ops = Owner {
+    sub: "sub-admin",
+    client: "ops",
+  };
+  // The check is part of the change: it does not matter what the caller
+  // saw before the admin stepped in.
+  assert_eq!(db.switch(&id, false, ops, true).unwrap(), Switched::Changed);
+  assert_eq!(db.switch(&id, true, owner, false).unwrap(), Switched::Held);
+  assert_eq!(followed(&w, &id).0, Status::NotFound);
+  assert_eq!(db.switch(&id, true, ops, true).unwrap(), Switched::Changed);
+  assert_eq!(
+    db.switch(&id, true, owner, false).unwrap(),
+    Switched::Unchanged
+  );
+  assert_eq!(
+    db.switch(&id, false, owner, false).unwrap(),
+    Switched::Changed
+  );
+  assert_eq!(
+    db.switch(&id, true, owner, false).unwrap(),
+    Switched::Changed
+  );
+}
+
+#[test]
+fn audit_ids_are_not_reused_after_the_log_is_emptied() {
+  let w = world();
+  w.create(&alice(), DEAD_URL);
+  w.create(&alice(), DEAD_URL);
+  let before = audit(&w, &admin(), "")[0]["id"].as_i64().unwrap();
+  rusqlite::Connection::open(&w.db_path)
+    .unwrap()
+    .execute("UPDATE audit SET at = 1", [])
+    .unwrap();
+  let db = Db::open(&w.db_path).unwrap();
+  assert_eq!(db.trim_audit(86_400).unwrap(), 2);
+  assert!(audit(&w, &admin(), "").is_empty());
+  w.create(&alice(), DEAD_URL);
+  let after = audit(&w, &admin(), "")[0]["id"].as_i64().unwrap();
+  assert!(after > before, "{after} follows {before}");
+}
+
+#[test]
+fn features_say_what_anyone_may_do_only_with_auth_off() {
+  let w = slug_world(lonkd::SlugPolicy::User);
+  let res = w.client.get("/api/features").dispatch();
+  assert_eq!(res.status(), Status::Ok);
+  let body: Value = res.into_json().unwrap();
+  // With auth on, what a caller may do is whoami's to say.
+  assert_eq!(
+    body,
+    serde_json::json!({"auth": true, "custom_slugs": false})
+  );
+}

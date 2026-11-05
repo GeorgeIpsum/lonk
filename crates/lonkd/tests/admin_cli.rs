@@ -287,3 +287,76 @@ fn an_import_refuses_what_it_cannot_read() {
     .unwrap();
   assert_eq!(code, Some(2));
 }
+
+#[test]
+fn a_manual_purge_queues_webhook_events_when_a_webhook_is_configured() {
+  let (_dir, path) = seeded();
+  let purge = |hooked: bool| {
+    let mut cmd = lonkd(&path);
+    cmd.args(["purge", "--older-than", "30d"]);
+    if hooked {
+      cmd
+        .env("LONK_WEBHOOK_URL", "http://127.0.0.1:1/hook")
+        .env("LONK_WEBHOOK_SECRET", "for-tests-only-not-real");
+    }
+    assert_eq!(cmd.output().unwrap().status.code(), Some(0));
+  };
+  purge(true);
+  let db = Db::open(path.to_str().unwrap()).unwrap();
+  let queued = db.due_webhooks(10).unwrap();
+  assert_eq!(queued.len(), 1);
+  assert_eq!(queued[0].event, "link.purged");
+  assert!(queued[0].body.contains("old0001"));
+}
+
+#[test]
+fn an_import_does_not_merge_pointers_into_an_unrelated_family() {
+  // The source: a pointer whose original has been deleted, so the
+  // original's slug survives only as the family's root.
+  let dir = tempfile::tempdir().unwrap();
+  let source = dir.path().join("source.db");
+  {
+    let db = Db::open(source.to_str().unwrap()).unwrap();
+    let extras = Extras {
+      pointable: true,
+      ..Extras::default()
+    };
+    assert!(db
+      .insert_with("shared1", "https://a.example/", "[]", Some(ALICE), extras)
+      .unwrap());
+    db.insert_pointer("theirptr", "shared1", ADMIN, None)
+      .unwrap();
+    assert!(db.delete("shared1").unwrap());
+  }
+  let file = dir.path().join("links.ndjson");
+  std::fs::write(&file, export(&source)).unwrap();
+
+  // The target: an unrelated link that happens to use the same slug.
+  let target = dir.path().join("target.db");
+  let db = Db::open(target.to_str().unwrap()).unwrap();
+  let limited = Extras {
+    pointable: true,
+    max_live_pointers: Some(1),
+    ..Extras::default()
+  };
+  assert!(db
+    .insert_with("shared1", "https://b.example/", "[]", Some(ALICE), limited)
+    .unwrap());
+
+  let refused = lonkd(&target).arg("import").arg(&file).output().unwrap();
+  assert_eq!(refused.status.code(), Some(1));
+  let why = String::from_utf8_lossy(&refused.stderr).to_string();
+  assert!(why.contains("theirptr") && why.contains("shared1"), "{why}");
+  assert!(db.get_managed("theirptr").unwrap().is_none());
+
+  let skipped = lonkd(&target)
+    .args(["import", "--on-conflict", "skip"])
+    .arg(&file)
+    .output()
+    .unwrap();
+  assert_eq!(skipped.status.code(), Some(0));
+  assert!(String::from_utf8_lossy(&skipped.stderr).contains("0 links imported, 1 skipped"));
+  // The target's link still has its whole limit to itself.
+  let counts = db.pointer_counts("shared1").unwrap().unwrap();
+  assert_eq!((counts.live, counts.total), (0, 0));
+}
