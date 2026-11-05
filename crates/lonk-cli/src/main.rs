@@ -77,6 +77,8 @@ fn run(cli: Cli) -> i32 {
       run_list(*all, owner.as_deref(), *limit, cli.profile.as_deref())
     }
     Some(Cmd::Rm { targets }) => run_rm(targets, cli.profile.as_deref()),
+    Some(Cmd::Disable { targets }) => run_switch(targets, false, cli.profile.as_deref()),
+    Some(Cmd::Enable { targets }) => run_switch(targets, true, cli.profile.as_deref()),
     None if cli.valid => run_valid(&cli.urls),
     None => run_shorten(&cli),
   }
@@ -781,6 +783,9 @@ fn run_status(target: &str, profile: Option<&str>) -> i32 {
           return EXIT_NETWORK;
         }
       };
+      if body.disabled {
+        eprintln!("{slug} is disabled; this is its destination");
+      }
       if body.alive {
         println!("alive ({})", body.http_status.unwrap_or(0));
         EXIT_OK
@@ -1291,6 +1296,11 @@ fn run_list(all: bool, owner: Option<&str>, limit: u32, profile: Option<&str>) -
         (Some(at), false) => at.clone(),
         (None, _) => "-".to_string(),
       };
+      let expires = if row.disabled {
+        format!("{expires} (disabled)")
+      } else {
+        expires
+      };
       let mut line = format!(
         "{}/{}\t{}\t{}\t{}",
         target.base, row.id, row.url, row.created_at, expires
@@ -1306,6 +1316,55 @@ fn run_list(all: bool, owner: Option<&str>, limit: u32, profile: Option<&str>) -
     }
     remaining -= page;
     before = rows.last().map(|r| r.id.clone());
+  }
+  EXIT_OK
+}
+
+/// `lonk disable` (`on` false) and `lonk enable`.
+fn run_switch(targets: &[String], on: bool, profile: Option<&str>) -> i32 {
+  let mut slugs = Vec::new();
+  for target in targets {
+    match extract_slug(target) {
+      Ok(slug) => slugs.push(slug),
+      Err(e) => {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
+    }
+  }
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  let (verb, done) = if on {
+    ("enable", "enabled")
+  } else {
+    ("disable", "disabled")
+  };
+  for slug in slugs {
+    match call(&target, "POST", &format!("/api/links/{slug}/{verb}"), None) {
+      Ok(_) => println!("{done} {slug}"),
+      // The route itself is missing, as opposed to the link.
+      Err(CallError::Status(404, msg)) if msg == "Not Found" => {
+        eprintln!(
+          "{} cannot {verb} links (authentication is off, or the server is too old)",
+          target.base
+        );
+        return EXIT_USAGE;
+      }
+      Err(CallError::Status(404, _)) => {
+        eprintln!("no such link: {slug}");
+        return EXIT_USAGE;
+      }
+      Err(CallError::Status(403, msg)) => {
+        eprintln!("{slug}: {msg}");
+        return EXIT_USAGE;
+      }
+      Err(e) => {
+        eprintln!("{slug}: {}", e.message());
+        return EXIT_NETWORK;
+      }
+    }
   }
   EXIT_OK
 }

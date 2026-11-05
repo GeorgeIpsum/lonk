@@ -51,6 +51,7 @@ entirely.
 | `GET /<id>/status`   | Live dead-link check against the stored destination.        |
 | `GET /api/links`     | The caller's links. Only when [authentication](auth.md) is on. |
 | `DELETE /api/links/<id>` | Delete a link. Only when authentication is on.          |
+| `POST /api/links/<id>/disable`, `/enable` | Switch a link off without deleting it, and back on. Only when authentication is on. |
 | `GET /.well-known/oauth-protected-resource` | Which issuer to get tokens from. Only when authentication is on. |
 
 The examples below are against a server with authentication off. With it
@@ -441,6 +442,42 @@ link is created and never changed:
 Every pointer stores its own copy of the link's metadata and headers, so
 the limits also bound how much disk one link's family can take: up to
 65535 times `LONK_METADATA_MAX_BYTES` with no tighter limit set.
+
+### `POST /api/links/<id>/disable` and `/enable`
+
+Switch a link off without deleting it, and back on. Needs
+[authentication](auth.md#calling-the-api) on; both take no body and answer
+`204`.
+
+```
+POST /api/links/k3TqW0z/disable
+POST /api/links/k3TqW0z/enable
+```
+
+- **What disabling does.** The link stops redirecting: `GET /<id>` and
+  `GET /<id>/qr` answer `404` `{"error":"no such link"}`, exactly as for a
+  slug that does not exist, so the public cannot tell a disabled link from
+  none. Everything else is kept: destination, headers, metadata, expiry,
+  [visit count](#visit-counts) and pointers. Nothing about the link's
+  content changes, and its expiry keeps running.
+- **Who may.** The link's owner or an admin. Anyone else gets the `404`
+  they would get for a missing link.
+- **An admin's disable holds.** If an admin disables someone else's link,
+  its owner cannot enable it: `403`, `{"error":"an admin disabled this
+  link; only an admin can enable it"}`. Owners undo their own disables.
+- **Repeating is harmless.** Disabling a disabled link, or enabling one
+  that is not disabled, answers `204` and changes nothing.
+- **Seeing it.** List rows and [`GET /api/links/<id>`](#get-apilinksid)
+  carry `"disabled": true`, for the owner, admins and `lonk-reader`
+  clients. [`GET /<id>/status`](#get-idstatus) still checks the
+  destination and adds `"disabled": true`.
+- **Pointers.** A pointer is a copy, so disabling a link does not disable
+  its pointers, and an admin can still point a new link at it. A disabled
+  pointer still counts as live against
+  [`max_live_pointers`](#pointer-limits); delete it to free the slot.
+
+Use it to pull a link while you look into something. To remove a link for
+good, [delete it](auth.md#calling-the-api).
 
 ### `GET /<id>/status`
 

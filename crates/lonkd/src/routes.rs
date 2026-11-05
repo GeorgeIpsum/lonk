@@ -386,8 +386,10 @@ pub async fn link_status(
 ) -> Result<Json<StatusResp>, ApiError> {
   let access = admit(gate, auth)?;
   // An expired link is gone for everyone, its owner included.
-  let url = match db.get_managed(id).map_err(db_error)? {
-    Some(link) if !link.expired && may_manage(&access, link.owner_sub.as_deref()) => link.url,
+  let (url, disabled) = match db.get_managed(id).map_err(db_error)? {
+    Some(link) if !link.expired && may_manage(&access, link.owner_sub.as_deref()) => {
+      (link.url, link.disabled)
+    }
     _ => return Err(not_found()),
   };
   let check_url = url.clone();
@@ -399,6 +401,7 @@ pub async fn link_status(
   Ok(Json(StatusResp {
     id: id.to_string(),
     url,
+    disabled,
     alive,
     http_status,
     error,
@@ -456,6 +459,56 @@ pub fn delete_link(
     _ => return Err(not_found()),
   }
   db.delete(id).map_err(db_error)?;
+  Ok(Status::NoContent)
+}
+
+/// Switch a link off without deleting it: it stops redirecting (the public
+/// sees the same 404 as for a slug that does not exist) and keeps its
+/// metadata, pointers and counts. For the link's owner or an admin.
+/// Disabling a disabled link changes nothing.
+/// Not available while auth is off.
+#[rocket::post("/api/links/<id>/disable")]
+pub fn disable_link(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  id: &str,
+) -> Result<Status, ApiError> {
+  let Access::Principal(who) = admit(gate, auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  match db.get_managed(id).map_err(db_error)? {
+    Some(link) if who.is_admin() || link.owner_sub.as_deref() == Some(who.sub.as_str()) => {}
+    _ => return Err(not_found()),
+  }
+  db.set_disabled(id, Some(&who.sub)).map_err(db_error)?;
+  Ok(Status::NoContent)
+}
+
+/// Switch a disabled link back on. For the link's owner or an admin, except
+/// that what an admin disabled on someone else's link only an admin
+/// enables. Enabling a link that is not disabled changes nothing.
+#[rocket::post("/api/links/<id>/enable")]
+pub fn enable_link(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  id: &str,
+) -> Result<Status, ApiError> {
+  let Access::Principal(who) = admit(gate, auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  let link = match db.get_managed(id).map_err(db_error)? {
+    Some(link) if who.is_admin() || link.owner_sub.as_deref() == Some(who.sub.as_str()) => link,
+    _ => return Err(not_found()),
+  };
+  if !who.is_admin() && link.disabled && link.disabled_by != link.owner_sub {
+    return Err(api_error(
+      Status::Forbidden,
+      "an admin disabled this link; only an admin can enable it",
+    ));
+  }
+  db.set_disabled(id, None).map_err(db_error)?;
   Ok(Status::NoContent)
 }
 

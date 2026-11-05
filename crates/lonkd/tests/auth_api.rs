@@ -1597,3 +1597,102 @@ fn a_pointer_can_be_given_a_slug_and_a_family_slug_is_not_reissued() {
   let again = r#"{"url": "https://example.com/other", "slug": "launch"}"#;
   assert_eq!(create_status(&w, &admin(), again).0, Status::Conflict);
 }
+
+fn switch(w: &World, who: &Caller, id: &str, to: &str) -> Status {
+  w.send(who, Method::Post, &format!("/api/links/{id}/{to}"), None)
+    .status()
+}
+
+#[test]
+fn a_disabled_link_stops_redirecting_and_comes_back_when_enabled() {
+  let w = world();
+  let id = w.create(&alice(), DEAD_URL);
+  followed(&w, &id);
+  assert_eq!(switch(&w, &alice(), &id, "disable"), Status::NoContent);
+  // To the public it is exactly a slug that does not exist.
+  assert_eq!(followed(&w, &id), followed(&w, "nosuch1"));
+  assert_eq!(
+    w.client.head(format!("/{id}")).dispatch().status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    w.client.get(format!("/{id}/qr")).dispatch().status(),
+    Status::NotFound
+  );
+  // Its owner, admins and readers are told; nothing else about it changed.
+  for who in [alice(), admin(), reader()] {
+    assert_eq!(lookup(&w, &who, &id)["disabled"], true);
+  }
+  assert_eq!(lookup(&w, &alice(), &id)["visits"]["count"], 1);
+  assert_eq!(w.list(&alice(), "/api/links")[0]["disabled"], true);
+  let status: Value = w
+    .send(&alice(), Method::Get, &format!("/{id}/status"), None)
+    .into_json()
+    .unwrap();
+  assert_eq!(status["disabled"], true);
+  // Again is fine.
+  assert_eq!(switch(&w, &alice(), &id, "disable"), Status::NoContent);
+
+  assert_eq!(switch(&w, &alice(), &id, "enable"), Status::NoContent);
+  assert_eq!(followed(&w, &id).0, Status::SeeOther);
+  assert!(lookup(&w, &alice(), &id).get("disabled").is_none());
+  assert_eq!(switch(&w, &alice(), &id, "enable"), Status::NoContent);
+}
+
+#[test]
+fn disabling_is_for_the_owner_or_an_admin_and_an_admins_disable_stays() {
+  let w = world();
+  let id = w.create(&alice(), DEAD_URL);
+  for to in ["disable", "enable"] {
+    assert_eq!(switch(&w, &bob(), &id, to), Status::NotFound);
+    assert_eq!(switch(&w, &reader(), &id, to), Status::Forbidden);
+    assert_eq!(switch(&w, &alice(), "nosuch1", to), Status::NotFound);
+  }
+  assert_eq!(followed(&w, &id).0, Status::SeeOther);
+
+  assert_eq!(switch(&w, &admin(), &id, "disable"), Status::NoContent);
+  let res = w.send(
+    &alice(),
+    Method::Post,
+    &format!("/api/links/{id}/enable"),
+    None,
+  );
+  assert_eq!(res.status(), Status::Forbidden);
+  let body: Value = res.into_json().unwrap();
+  assert_eq!(
+    body["error"],
+    "an admin disabled this link; only an admin can enable it"
+  );
+  // The owner disabling it as well does not take the admin's hold away.
+  assert_eq!(switch(&w, &alice(), &id, "disable"), Status::NoContent);
+  assert_eq!(switch(&w, &alice(), &id, "enable"), Status::Forbidden);
+  assert_eq!(followed(&w, &id).0, Status::NotFound);
+  assert_eq!(switch(&w, &admin(), &id, "enable"), Status::NoContent);
+  assert_eq!(followed(&w, &id).0, Status::SeeOther);
+}
+
+#[test]
+fn a_disabled_pointer_still_uses_its_live_slot_and_pointers_are_independent() {
+  let w = world();
+  let original = create_body(&w, &alice(), &limited("1", "null"));
+  let original = original["id"].as_str().unwrap();
+  let (status, first) = point(&w, &admin(), original, "{}");
+  assert_eq!(status, Status::Created);
+  let first = first["id"].as_str().unwrap();
+
+  assert_eq!(switch(&w, &admin(), first, "disable"), Status::NoContent);
+  let (status, refused) = point(&w, &admin(), original, "{}");
+  assert_eq!(status, Status::Conflict);
+  assert_eq!(
+    refused["error"],
+    "this link has reached its limit of live pointers"
+  );
+  assert_eq!(switch(&w, &admin(), first, "enable"), Status::NoContent);
+
+  // Disabling the original leaves its pointer working, and it can still
+  // be pointed at.
+  assert_eq!(switch(&w, &alice(), original, "disable"), Status::NoContent);
+  assert_eq!(followed(&w, original).0, Status::NotFound);
+  assert_eq!(followed(&w, first).0, Status::SeeOther);
+  assert!(lookup(&w, &admin(), first).get("disabled").is_none());
+}

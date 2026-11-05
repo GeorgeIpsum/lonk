@@ -25,6 +25,8 @@ Beyond plain short links, all optional:
   [limits](server.md#pointer-limits) the link's creator sets.
 - **[Custom slugs](server.md#choosing-the-slug):** admins (or everyone, if
   the server says so) can name a link instead of getting a generated slug.
+- **[Disabling](server.md#post-apilinksiddisable-and-enable):** a link can
+  be switched off without deleting it, and back on.
 - **[Visit counts](server.md#visit-counts):** how often each link has been
   followed and when last, for its owner and admins. Nothing about visitors
   is stored.

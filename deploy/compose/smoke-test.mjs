@@ -299,6 +299,23 @@ try {
   res = await api(key, token, 'DELETE', `/api/links/${limited.id}`);
   check('the owner tidies the limited link away', res.status === 204, `status ${res.status}`);
 
+  // Disabling: the link is kept but does not redirect; an admin's disable holds.
+  res = await api(key, token, 'POST', `/api/links/${tagged.id}/disable`);
+  check('the owner disables a link', res.status === 204, `status ${res.status}`);
+  res = await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
+  check('a disabled link does not redirect', res.status === 404, `status ${res.status}`);
+  res = await api(key, token, 'GET', `/api/links/${tagged.id}`);
+  check('its owner sees it is disabled', (await res.json()).disabled === true);
+  res = await api(key, token, 'POST', `/api/links/${tagged.id}/enable`);
+  check('the owner enables it again', res.status === 204, `status ${res.status}`);
+  await api(otherKey, otherTok, 'POST', `/api/links/${tagged.id}/disable`);
+  res = await api(key, token, 'POST', `/api/links/${tagged.id}/enable`);
+  check('an owner cannot undo an admin\'s disable', res.status === 403, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'POST', `/api/links/${tagged.id}/enable`);
+  check('the admin can', res.status === 204, `status ${res.status}`);
+  res = await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
+  check('the enabled link redirects again', res.status === 303, `status ${res.status}`);
+
   // Custom slugs: by default an admin's to choose.
   const chosen = `smoke-${Date.now()}`;
   res = await api(key, token, 'POST', '/api/links', { url: 'https://example.com/slug', slug: chosen });
