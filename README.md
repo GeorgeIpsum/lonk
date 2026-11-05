@@ -134,6 +134,13 @@ signed JSON event for each change: `link.created`, `pointer.created`,
 [guide](docs/guide/server.md#webhooks) for the body and how to check the
 signature.
 
+### Export and import
+
+`lonkd export > links.ndjson` writes every link as one JSON object per
+line, and `lonkd import links.ndjson` adds them to another server's
+database, keeping slugs, owners, times and counts. See
+[Moving links between servers](docs/guide/deployment.md#moving-links-between-servers).
+
 ### Cleaning up expired links
 
 Expired links are kept until deleted. `LONK_PURGE_EXPIRED_AFTER=30d` makes

@@ -122,3 +122,41 @@ first (`sudo systemctl stop lonkd` / `sudo launchctl bootout system
 /Library/LaunchDaemons/com.lonk.lonkd.plist`), copy the file, then start
 it again — or use `sqlite3 lonk.db ".backup lonk.db.bak"`, which is safe
 to run against a live database.
+
+## Moving links between servers
+
+A file copy is the right backup: it is everything, exactly. To move links
+into a server that already has some, or to keep them in a form other
+tools can read, use an export instead:
+
+```bash
+lonkd export > links.ndjson                      # on the old host
+lonkd import links.ndjson                        # on the new one
+lonkd import --on-conflict skip links.ndjson     # leave out slugs already in use
+```
+
+Both work on the database file named by `LONK_DB`, need no token, and can
+run while `lonkd` is serving. In Docker, run them in the container:
+`docker compose exec lonkd lonkd export > links.ndjson`.
+
+- **The file** is one JSON object per line. The first says what it is
+  (`"format": "lonk-export"`, the schema version, when it was made); then
+  one per link with everything about it, and one per family of
+  [pointers](server.md#pointer-limits). It holds every owner's
+  destinations and metadata, so protect it like the database.
+- **What is kept.** Slugs, destinations, headers, owners, creation and
+  expiry times, metadata, pointer links and their limits and counts,
+  [visit counts](server.md#visit-counts) and disabled state. Owners are
+  the issuer's subject ids, so they only mean something on a server using
+  the same issuer.
+- **What is not.** The [audit log](server.md#get-apiaudit) and queued
+  [webhook](server.md#webhooks) deliveries. Importing sends no webhook
+  events, and both commands write one entry (`links.export`,
+  `links.import`) to the audit log of the database they ran on.
+- **All or nothing.** An import either adds every link or none. A slug
+  already in use on the target stops it, naming the slug, unless you pass
+  `--on-conflict skip`, which leaves those links out and reports how many.
+  Nothing on the target is ever overwritten.
+- **Versions.** The target is brought up to date before importing. An
+  export from an older `lonkd` imports into a newer one; one from a newer
+  `lonkd` is refused, so upgrade the target first.

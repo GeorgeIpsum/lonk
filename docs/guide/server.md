@@ -597,6 +597,7 @@ anyone else), and only with [authentication](auth.md#calling-the-api) on.
 | `pointer.create` | an admin creates a pointer | `points_to`: the link it was made from |
 | `link.disable`, `link.enable` | a link's state actually changes | `owner`, if it is not the actor's own link |
 | `link.delete` | a link is deleted | `owner`, if it is not the actor's own link |
+| `links.export`, `links.import` | an operator runs [`lonkd export` or `lonkd import`](deployment.md#moving-links-between-servers) | `count` (and `skipped` for an import); the actor is `lonkd` |
 | `link.purge` | the server [deletes expired links](#cleaning-up-expired-links) | `count`: how many; the actor is `lonkd` and there is no `link_id` |
 
 - **What is in it.** The time, the actor (`sub` and client), the action
