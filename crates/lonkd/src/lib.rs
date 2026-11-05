@@ -3,6 +3,7 @@ pub mod db;
 pub mod rate;
 pub mod routes;
 pub mod web_assets;
+pub mod webhook;
 
 use lonkd_auth::{Auth, AuthConfig, AuthState};
 use rocket::{Build, Rocket};
@@ -35,6 +36,8 @@ pub struct Settings {
   /// Links that expired longer ago than this many seconds are deleted.
   /// `None` keeps them until someone deletes them.
   pub purge_expired_after: Option<u64>,
+  /// Where changes to links are sent. `None`: nowhere.
+  pub webhook: Option<webhook::Webhook>,
 }
 
 /// Who may choose the slug of a link they create, instead of getting a
@@ -73,6 +76,7 @@ impl Default for Settings {
       max_links_per_owner: None,
       create_rate: None,
       purge_expired_after: None,
+      webhook: None,
     }
   }
 }
@@ -144,6 +148,22 @@ impl Settings {
           .map_err(|e| format!("LONK_PURGE_EXPIRED_AFTER: {e}"))?,
       );
     }
+    let set = |name: &str| get(name).filter(|raw| !raw.trim().is_empty());
+    if let Some(url) = set("LONK_WEBHOOK_URL") {
+      let metadata = matches!(
+        set("LONK_WEBHOOK_METADATA")
+          .unwrap_or_default()
+          .trim()
+          .to_ascii_lowercase()
+          .as_str(),
+        "true" | "yes" | "1"
+      );
+      settings.webhook = Some(webhook::Webhook::new(
+        url.trim().to_string(),
+        set("LONK_WEBHOOK_SECRET"),
+        metadata,
+      )?);
+    }
     if let Some(raw) = get("LONK_AUDIT_RETENTION_DAYS").filter(|raw| !raw.trim().is_empty()) {
       settings.audit_retention_days = match raw.trim().parse::<u32>() {
         Ok(days) if (1..=36500).contains(&days) => Some(days),
@@ -180,6 +200,17 @@ pub const PURGE_BATCH: u32 = 500;
 
 /// What the server tidies up by itself. Run at startup and then hourly.
 pub fn housekeep(db: &db::Db, settings: &Settings) {
+  // Before purging, so a link is announced as expired before it is gone.
+  loop {
+    match db.announce_expired(PURGE_BATCH) {
+      Ok(n) if n < PURGE_BATCH as usize => break,
+      Ok(_) => {}
+      Err(e) => {
+        eprintln!("lonkd: could not look for expired links: {e}");
+        break;
+      }
+    }
+  }
   if let Some(secs) = settings.purge_expired_after {
     // In batches, so a first run on an old database does not hold the
     // connection for long.
@@ -204,6 +235,18 @@ pub fn housekeep(db: &db::Db, settings: &Settings) {
 fn housekeeping(db: db::Db, settings: Settings) -> rocket::fairing::AdHoc {
   rocket::fairing::AdHoc::on_liftoff("housekeeping", move |_| {
     Box::pin(async move {
+      if let Some(hook) = settings.webhook.clone() {
+        let db = db.clone();
+        rocket::tokio::spawn(async move {
+          let mut tick = rocket::tokio::time::interval(std::time::Duration::from_secs(2));
+          loop {
+            tick.tick().await;
+            let (db, hook) = (db.clone(), hook.clone());
+            let _ =
+              rocket::tokio::task::spawn_blocking(move || webhook::deliver_due(&db, &hook)).await;
+          }
+        });
+      }
       rocket::tokio::spawn(async move {
         let mut tick = rocket::tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
@@ -229,6 +272,9 @@ pub fn rocket_app_with(
   settings: Settings,
 ) -> Rocket<Build> {
   let db = db::Db::open(db_path).expect("failed to open database");
+  if let Some(hook) = &settings.webhook {
+    db.enable_webhooks(hook.metadata);
+  }
   let auth = auth.map(|cfg| {
     Arc::new(AuthState::new(cfg).unwrap_or_else(|e| panic!("failed to set up auth: {e}")))
   });
@@ -363,6 +409,25 @@ mod tests {
     assert!(from(&[("LONK_CREATE_RATE", "fast")])
       .unwrap_err()
       .contains("LONK_CREATE_RATE"));
+    assert_eq!(Settings::default().webhook, None);
+    // Long enough to be accepted; a name, so scanners do not take it for real.
+    const SIGNING: &str = "for-tests-only-not-real";
+    let hooked = from(&[
+      ("LONK_WEBHOOK_URL", "https://hooks.example/lonk"),
+      ("LONK_WEBHOOK_SECRET", SIGNING),
+      ("LONK_WEBHOOK_METADATA", "true"),
+    ])
+    .unwrap();
+    let hook = hooked.webhook.unwrap();
+    assert!(hook.metadata && hook.url == "https://hooks.example/lonk");
+    assert!(from(&[("LONK_WEBHOOK_URL", "https://hooks.example/lonk")])
+      .unwrap_err()
+      .contains("LONK_WEBHOOK_SECRET"));
+    // A secret alone does nothing.
+    assert_eq!(
+      from(&[("LONK_WEBHOOK_SECRET", SIGNING)]).unwrap().webhook,
+      None
+    );
     assert_eq!(Settings::default().purge_expired_after, None);
     let purging = from(&[("LONK_PURGE_EXPIRED_AFTER", "30d")]).unwrap();
     assert_eq!(purging.purge_expired_after, Some(30 * 86_400));

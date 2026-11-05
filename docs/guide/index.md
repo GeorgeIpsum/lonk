@@ -31,6 +31,8 @@ Beyond plain short links, all optional:
   deleted, disabled and enabled which links.
 - **[Quotas and rate limits](server.md#quotas-and-rate-limits):** optional
   caps on how many links one owner may have and how fast they create them.
+- **[Webhooks](server.md#webhooks):** a signed `POST` to your backend for
+  each change to a link.
 - **[Visit counts](server.md#visit-counts):** how often each link has been
   followed and when last, for its owner and admins. Nothing about visitors
   is stored.

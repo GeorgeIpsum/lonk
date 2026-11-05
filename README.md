@@ -124,6 +124,15 @@ old short URL stays dead.
 digits, `-` or `_`. `LONK_CUSTOM_SLUGS` sets who may: `off`, `admin` (the
 default) or `user`.
 
+### Webhooks
+
+Set `LONK_WEBHOOK_URL` and `LONK_WEBHOOK_SECRET` and the server `POST`s a
+signed JSON event for each change: `link.created`, `pointer.created`,
+`link.disabled`, `link.enabled`, `link.deleted`, `link.expired`,
+`link.purged`. Deliveries are retried for a day. See the
+[guide](docs/guide/server.md#webhooks) for the body and how to check the
+signature.
+
 ### Cleaning up expired links
 
 Expired links are kept until deleted. `LONK_PURGE_EXPIRED_AFTER=30d` makes
