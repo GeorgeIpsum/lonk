@@ -137,7 +137,7 @@ lonk --valid https://maybe.example
 Runs the same local validation as shortening (scheme must be `http` or
 `https`, URL must parse) but makes **no network request and needs no
 profile or config file** — useful in scripts. Prints `valid` or `invalid:
-<reason>` per URL and exits non-zero if any URL was invalid.
+[reason]` per URL and exits non-zero if any URL was invalid.
 
 ## `status`
 
@@ -149,7 +149,7 @@ lonk status https://s.example.com/Ab3dEf9
 
 Accepts either a bare slug or a full short URL (the last non-empty path
 segment is used as the slug). Calls the configured server's `GET
-/<id>/status` (documented in [Running the server](server.md)) and prints
+/[id]/status` (documented in [Running the server](server.md)) and prints
 one of:
 
 ```
@@ -158,7 +158,7 @@ dead (404)
 dead (<transport error>)
 ```
 
-Unknown slugs print `no such link: <slug>` (the server's `404` translated
+Unknown slugs print `no such link: [slug]` (the server's `404` translated
 to a CLI message).
 
 ## Exit codes
