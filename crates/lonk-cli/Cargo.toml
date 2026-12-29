@@ -22,7 +22,7 @@ base64 = "0.22"
 # Same rustls as ureq, for a custom CA and a TLS client certificate.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
-webpki-roots = "0.26"
+webpki-roots = "1.0"
 
 [dev-dependencies]
 lonkd-auth = { path = "../lonkd-auth", features = ["test-util"] }
