@@ -34,10 +34,10 @@ fn start_server(dbdir: &std::path::Path) -> ServerGuard {
 }
 
 fn create_link(base: &str, url: &str) -> String {
-  let resp = ureq::post(&format!("{base}/api/links"))
+  let mut resp = ureq::post(&format!("{base}/api/links"))
     .send_json(serde_json::json!({ "url": url }))
     .expect("create link");
-  let body: serde_json::Value = resp.into_json().expect("json");
+  let body: serde_json::Value = resp.body_mut().read_json().expect("json");
   body["id"].as_str().expect("id").to_string()
 }
 
@@ -53,7 +53,8 @@ fn status_reports_alive_and_dead_destinations() {
   let body: serde_json::Value = ureq::get(&format!("{base}/{alive_id}/status"))
     .call()
     .expect("status call")
-    .into_json()
+    .body_mut()
+    .read_json()
     .expect("json");
   assert_eq!(body["alive"], true, "body: {body}");
   assert_eq!(body["http_status"], 200);
@@ -63,7 +64,8 @@ fn status_reports_alive_and_dead_destinations() {
   let body: serde_json::Value = ureq::get(&format!("{base}/{dead_id}/status"))
     .call()
     .expect("status call")
-    .into_json()
+    .body_mut()
+    .read_json()
     .expect("json");
   assert_eq!(body["alive"], false);
   assert_eq!(body["http_status"], 404);
@@ -72,7 +74,8 @@ fn status_reports_alive_and_dead_destinations() {
   let body: serde_json::Value = ureq::get(&format!("{base}/{refused_id}/status"))
     .call()
     .expect("status call")
-    .into_json()
+    .body_mut()
+    .read_json()
     .expect("json");
   assert_eq!(body["alive"], false);
   assert!(body.get("http_status").is_none() || body["http_status"].is_null());

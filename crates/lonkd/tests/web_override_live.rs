@@ -42,7 +42,8 @@ fn get_index() -> String {
   ureq::get(&format!("http://127.0.0.1:{PORT}/"))
     .call()
     .expect("GET /")
-    .into_string()
+    .body_mut()
+    .read_to_string()
     .expect("body")
 }
 
@@ -66,7 +67,9 @@ fn web_dir_overrides_embedded_ui() {
     let css = ureq::get(&format!("http://127.0.0.1:{PORT}/extra.css"))
       .call()
       .expect("GET css");
-    let content_type = css.header("Content-Type").expect("content-type header");
+    let content_type = css.headers()["Content-Type"]
+      .to_str()
+      .expect("content-type header");
     assert!(content_type.starts_with("text/css"), "got {content_type}");
   } // ServerGuard dropped -> port free
 

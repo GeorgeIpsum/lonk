@@ -709,10 +709,10 @@ fn expiry_from_the_flag_and_from_the_profile_default() {
 
 /// Where a short link sends people, without following it.
 fn location(short: &str) -> String {
-  let agent = ureq::AgentBuilder::new().redirects(0).build();
+  let agent = ureq::Agent::from(ureq::Agent::config_builder().max_redirects(0).build());
   let res = agent.get(short.trim()).call().expect("short link answers");
   assert_eq!(res.status(), 303);
-  res.header("Location").unwrap().to_string()
+  res.headers()["Location"].to_str().unwrap().to_string()
 }
 
 #[test]
@@ -887,7 +887,7 @@ fn pointers_from_the_cli() {
   assert!(err.contains("lonk-admin"), "{err}");
   std::thread::sleep(Duration::from_millis(2100));
   let dead = ureq::get(brief.trim()).call();
-  assert!(matches!(dead, Err(ureq::Error::Status(404, _))));
+  assert!(matches!(dead, Err(ureq::Error::StatusCode(404))));
 
   // The admin refreshes it: a new short link to the same place, carrying
   // the same metadata, with an expiry of its own.

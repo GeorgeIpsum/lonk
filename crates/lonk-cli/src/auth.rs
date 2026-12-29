@@ -2,6 +2,7 @@
 //! from the issuer via `client_credentials` with a signed client assertion,
 //! and a DPoP proof (RFC 9449) on every request.
 
+use crate::net::{self, Payload};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
@@ -207,14 +208,10 @@ impl Key {
   }
 }
 
-// ureq's error type is large; box it so every `Result` here stays small.
-fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, Box<ureq::Error>> {
-  agent
-    .get(url)
-    .call()
-    .map_err(Box::new)?
+fn get_json(agent: &ureq::Agent, url: &str) -> Result<Value, net::Error> {
+  net::send(agent, "GET", url, &[], Payload::None)?
     .into_json()
-    .map_err(|e| Box::new(ureq::Error::from(e)))
+    .map_err(net::Error::Transport)
 }
 
 /// What a lonk server says about logging in to it.
@@ -239,11 +236,9 @@ pub fn discover(agent: &ureq::Agent, base: &str) -> Result<Option<Discovery>, St
         cli_client_id: meta["lonk_cli_client_id"].as_str().map(str::to_string),
       }))
     }
-    Err(e) => match *e {
-      ureq::Error::Status(404, _) => Ok(None),
-      ureq::Error::Status(code, _) => Err(format!("{url}: server returned {code}")),
-      other => Err(other.to_string()),
-    },
+    Err(net::Error::Status(404, _)) => Ok(None),
+    Err(net::Error::Status(code, _)) => Err(format!("{url}: server returned {code}")),
+    Err(other) => Err(other.to_string()),
   }
 }
 
@@ -420,28 +415,31 @@ impl Session {
       .map_err(|e| format!("{e} (the issuer does not offer device login)"))?;
     let token_endpoint = issuer_endpoint(&session.agent, issuer, "token_endpoint")?;
 
-    let start: Value = session
-      .agent
-      .post(&device_endpoint)
-      // offline_access: a refresh token that outlives the browser session,
-      // so the login lasts until it is revoked or goes unused for too long.
-      .send_form(&[("client_id", client_id), ("scope", "openid offline_access")])
-      .map_err(|e| match e {
-        ureq::Error::Status(code, resp) => {
-          let body: Value = resp.into_json().unwrap_or(Value::Null);
-          format!(
-            "the issuer refused to start a login for client '{client_id}': {}",
-            body["error_description"]
-              .as_str()
-              .or(body["error"].as_str())
-              .map(str::to_string)
-              .unwrap_or_else(|| format!("status {code}"))
-          )
-        }
-        other => format!("cannot reach the issuer: {other}"),
-      })?
-      .into_json()
-      .map_err(|e| format!("bad device authorization response: {e}"))?;
+    // offline_access: a refresh token that outlives the browser session,
+    // so the login lasts until it is revoked or goes unused for too long.
+    let start: Value = net::send(
+      &session.agent,
+      "POST",
+      &device_endpoint,
+      &[],
+      Payload::Form(&[("client_id", client_id), ("scope", "openid offline_access")]),
+    )
+    .map_err(|e| match e {
+      net::Error::Status(code, resp) => {
+        let body: Value = resp.into_json().unwrap_or(Value::Null);
+        format!(
+          "the issuer refused to start a login for client '{client_id}': {}",
+          body["error_description"]
+            .as_str()
+            .or(body["error"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("status {code}"))
+        )
+      }
+      other => format!("cannot reach the issuer: {other}"),
+    })?
+    .into_json()
+    .map_err(|e| format!("bad device authorization response: {e}"))?;
     let text = |name: &str| start[name].as_str().map(str::to_string);
     let device_code =
       text("device_code").ok_or("device authorization response has no device_code")?;
@@ -533,25 +531,28 @@ impl Session {
     form: &dyn Fn() -> Vec<(String, String)>,
   ) -> Result<Value, TokenError> {
     let send = |nonce: Option<&str>| {
-      let mut request = self.agent.post(endpoint);
+      let mut headers = Vec::new();
       if let Proof::Key(key) = &self.proof {
-        request = request.set("DPoP", &key.proof("POST", endpoint, None, nonce));
+        headers.push(("DPoP", key.proof("POST", endpoint, None, nonce)));
       }
       let fields = form();
       let fields: Vec<(&str, &str)> = fields
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-      request.send_form(&fields).map_err(Box::new)
+      net::send(
+        &self.agent,
+        "POST",
+        endpoint,
+        &headers,
+        Payload::Form(&fields),
+      )
     };
     let mut result = send(None);
     // An issuer may demand a server-chosen nonce in the proof: retry once with it.
     let nonce = match &result {
-      Err(e) => match e.as_ref() {
-        ureq::Error::Status(_, resp) => resp.header("DPoP-Nonce").map(str::to_string),
-        _ => None,
-      },
-      Ok(_) => None,
+      Err(net::Error::Status(_, resp)) => resp.header("DPoP-Nonce").map(str::to_string),
+      _ => None,
     };
     if let Some(nonce) = nonce {
       result = send(Some(&nonce));
@@ -561,25 +562,23 @@ impl Session {
         code: None,
         message: format!("bad token response: {e}"),
       }),
-      Err(e) => match *e {
-        ureq::Error::Status(status, resp) => {
-          let body: Value = resp.into_json().unwrap_or(Value::Null);
-          let code = body["error"].as_str().map(str::to_string);
-          let reason = body["error_description"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| code.clone())
-            .unwrap_or_else(|| format!("status {status}"));
-          Err(TokenError {
-            code,
-            message: format!("the issuer refused client '{}': {reason}", self.client_id),
-          })
-        }
-        other => Err(TokenError {
-          code: None,
-          message: format!("cannot reach the issuer: {other}"),
-        }),
-      },
+      Err(net::Error::Status(status, resp)) => {
+        let body: Value = resp.into_json().unwrap_or(Value::Null);
+        let code = body["error"].as_str().map(str::to_string);
+        let reason = body["error_description"]
+          .as_str()
+          .map(str::to_string)
+          .or_else(|| code.clone())
+          .unwrap_or_else(|| format!("status {status}"));
+        Err(TokenError {
+          code,
+          message: format!("the issuer refused client '{}': {reason}", self.client_id),
+        })
+      }
+      Err(other) => Err(TokenError {
+        code: None,
+        message: format!("cannot reach the issuer: {other}"),
+      }),
     }
   }
 

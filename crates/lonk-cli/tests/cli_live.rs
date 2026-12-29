@@ -171,14 +171,15 @@ fn shorten_end_to_end() {
   }
 
   // a short link actually redirects to the original
-  let resp = ureq::AgentBuilder::new()
-    .redirects(0)
-    .build()
+  let resp = ureq::Agent::from(ureq::Agent::config_builder().max_redirects(0).build())
     .get(lines[0])
     .call()
     .expect("GET short link");
   assert_eq!(resp.status(), 303);
-  assert_eq!(resp.header("Location"), Some("https://example.com/first"));
+  assert_eq!(
+    resp.headers().get("Location").and_then(|v| v.to_str().ok()),
+    Some("https://example.com/first")
+  );
 
   // --qr: link line, then a unicode qr block
   let out = lonk_with_config(tmp.path())
@@ -282,15 +283,13 @@ fn shorten_with_trailing_slash_config_base_url() {
 
   // the short link must actually resolve, proving the create request landed
   // on the real /api/links route rather than a doubled-slash 404.
-  let resp = ureq::AgentBuilder::new()
-    .redirects(0)
-    .build()
+  let resp = ureq::Agent::from(ureq::Agent::config_builder().max_redirects(0).build())
     .get(short)
     .call()
     .expect("GET short link");
   assert_eq!(resp.status(), 303);
   assert_eq!(
-    resp.header("Location"),
+    resp.headers().get("Location").and_then(|v| v.to_str().ok()),
     Some("https://example.com/trailing-slash-config")
   );
 }
@@ -344,14 +343,20 @@ fn shorten_with_headers_end_to_end() {
   let stdout = String::from_utf8_lossy(&out.stdout);
   let short = stdout.lines().next().unwrap();
 
-  let resp = ureq::AgentBuilder::new()
-    .redirects(0)
-    .build()
+  let resp = ureq::Agent::from(ureq::Agent::config_builder().max_redirects(0).build())
     .get(short)
     .call()
     .expect("GET short link");
   assert_eq!(resp.status(), 303);
-  assert_eq!(resp.header("X-Demo"), Some("1"));
-  let cookies: Vec<&str> = resp.all("Set-Cookie");
+  assert_eq!(
+    resp.headers().get("X-Demo").and_then(|v| v.to_str().ok()),
+    Some("1")
+  );
+  let cookies: Vec<&str> = resp
+    .headers()
+    .get_all("Set-Cookie")
+    .iter()
+    .map(|v| v.to_str().unwrap())
+    .collect();
   assert_eq!(cookies, vec!["a=1", "b=2"]);
 }

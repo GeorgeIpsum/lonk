@@ -98,9 +98,7 @@ pub fn parse_jwks(jwks: &serde_json::Value) -> Vec<Jwk> {
 }
 
 fn agent() -> ureq::Agent {
-  ureq::AgentBuilder::new()
-    .timeout(Duration::from_secs(5))
-    .build()
+  crate::http::agent(Duration::from_secs(5), 10, true)
 }
 
 pub fn fetch_jwks(url: &str) -> Result<Vec<Jwk>, String> {
@@ -108,7 +106,8 @@ pub fn fetch_jwks(url: &str) -> Result<Vec<Jwk>, String> {
     .get(url)
     .call()
     .map_err(|e| format!("cannot fetch JWKS from {url}: {e}"))?
-    .into_json()
+    .body_mut()
+    .read_json()
     .map_err(|e| format!("JWKS at {url} is not JSON: {e}"))?;
   let keys = parse_jwks(&body);
   if keys.is_empty() {
@@ -127,7 +126,8 @@ pub fn discover_jwks_url(issuer: &str) -> Result<String, String> {
     .get(&url)
     .call()
     .map_err(|e| format!("cannot fetch {url}: {e}"))?
-    .into_json()
+    .body_mut()
+    .read_json()
     .map_err(|e| format!("{url} is not JSON: {e}"))?;
   body
     .get("jwks_uri")
