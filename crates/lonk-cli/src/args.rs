@@ -73,6 +73,12 @@ pub struct Cli {
   #[arg(long, value_name = "N|none", conflicts_with = "no_pointable")]
   pub max_total_pointers: Option<String>,
 
+  /// Give the created link this slug instead of a generated one (exactly
+  /// one URL; 3 to 64 letters, digits, '-' or '_'). The server decides who
+  /// may: by default only admins
+  #[arg(long, value_name = "NAME")]
+  pub slug: Option<String>,
+
   #[command(subcommand)]
   pub cmd: Option<Cmd>,
 }
@@ -170,6 +176,9 @@ pub enum Cmd {
     /// profile default
     #[arg(long, value_name = "DURATION")]
     expires: Option<String>,
+    /// Give the new link this slug instead of a generated one
+    #[arg(long, value_name = "NAME")]
+    slug: Option<String>,
   },
   /// Delete links you created
   Rm {
@@ -378,7 +387,9 @@ mod tests {
       .unwrap()
       .cmd
     {
-      Some(Cmd::Point { target, expires }) => {
+      Some(Cmd::Point {
+        target, expires, ..
+      }) => {
         assert_eq!(
           (target.as_str(), expires.as_deref()),
           ("Ab3dEf9", Some("7d"))

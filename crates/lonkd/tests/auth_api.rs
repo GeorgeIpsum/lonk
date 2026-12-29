@@ -1489,3 +1489,111 @@ fn an_admin_sees_the_visits_of_a_whole_family_of_pointers() {
   assert_eq!(own["visits"]["count"], 1);
   assert!(own["visits"].get("family").is_none());
 }
+
+fn slug_world(policy: lonkd::SlugPolicy) -> World {
+  world_with(lonkd::Settings {
+    custom_slugs: policy,
+    ..lonkd::Settings::default()
+  })
+}
+
+fn create_status(w: &World, who: &Caller, body: &str) -> (Status, Value) {
+  let res = w.send(who, Method::Post, "/api/links", Some(body));
+  (res.status(), res.into_json().unwrap())
+}
+
+#[test]
+fn by_default_only_an_admin_chooses_a_slug() {
+  let w = world();
+  let body = r#"{"url": "https://example.com/s", "slug": "spring-sale"}"#;
+  let (status, refused) = create_status(&w, &alice(), body);
+  assert_eq!(status, Status::Forbidden);
+  assert_eq!(
+    refused["error"],
+    "choosing a slug requires the lonk-admin role"
+  );
+  assert_eq!(followed(&w, "spring-sale").0, Status::NotFound);
+
+  let (status, made) = create_status(&w, &admin(), body);
+  assert_eq!(status, Status::Created);
+  assert_eq!(made["id"], "spring-sale");
+  assert_eq!(made["short_url"], "/spring-sale");
+  assert_eq!(followed(&w, "spring-sale").0, Status::SeeOther);
+
+  let (status, taken) = create_status(&w, &admin(), body);
+  assert_eq!(status, Status::Conflict);
+  assert_eq!(taken["error"], "that slug is taken");
+  // Slugs are case-sensitive, like generated ones.
+  let other = r#"{"url": "https://example.com/s", "slug": "Spring-Sale"}"#;
+  assert_eq!(create_status(&w, &admin(), other).0, Status::Created);
+}
+
+#[test]
+fn the_server_decides_who_chooses_slugs() {
+  let body = r#"{"url": "https://example.com/s", "slug": "mine"}"#;
+  let open = slug_world(lonkd::SlugPolicy::User);
+  assert_eq!(create_status(&open, &alice(), body).0, Status::Created);
+  let whoami = |w: &World, who: &Caller| -> Value {
+    w.send(who, Method::Get, "/api/whoami", None)
+      .into_json()
+      .unwrap()
+  };
+  assert_eq!(whoami(&open, &alice())["custom_slugs"], true);
+  assert!(whoami(&open, &reader()).get("custom_slugs").is_none());
+
+  let off = slug_world(lonkd::SlugPolicy::Off);
+  let (status, refused) = create_status(&off, &admin(), body);
+  assert_eq!(status, Status::Forbidden);
+  assert_eq!(
+    refused["error"],
+    "this server does not let you choose a slug"
+  );
+  assert!(whoami(&off, &admin()).get("custom_slugs").is_none());
+
+  let default = world();
+  assert_eq!(whoami(&default, &admin())["custom_slugs"], true);
+  assert!(whoami(&default, &alice()).get("custom_slugs").is_none());
+}
+
+#[test]
+fn a_chosen_slug_must_be_plain_and_not_reserved() {
+  let w = world();
+  for bad in ["ab", "has.dot", "has space", "a/b", "api", "Status", "qr"] {
+    let body = format!(r#"{{"url": "https://example.com/s", "slug": "{bad}"}}"#);
+    let (status, _) = create_status(&w, &admin(), &body);
+    assert_eq!(status, Status::BadRequest, "{bad}");
+  }
+  let long = format!(
+    r#"{{"url": "https://example.com/s", "slug": "{}"}}"#,
+    "a".repeat(65)
+  );
+  assert_eq!(create_status(&w, &admin(), &long).0, Status::BadRequest);
+}
+
+#[test]
+fn a_pointer_can_be_given_a_slug_and_a_family_slug_is_not_reissued() {
+  let w = world();
+  let original = create_body(
+    &w,
+    &admin(),
+    r#"{"url": "https://example.com/p", "slug": "launch", "pointable": true}"#,
+  );
+  assert_eq!(original["id"], "launch");
+  let (status, pointer) = point(&w, &admin(), "launch", r#"{"slug": "launch-2"}"#);
+  assert_eq!(status, Status::Created);
+  assert_eq!(pointer["id"], "launch-2");
+  assert_eq!(pointer["points_to"], "launch");
+  let (status, taken) = point(&w, &admin(), "launch", r#"{"slug": "launch-2"}"#);
+  assert_eq!(status, Status::Conflict);
+  assert_eq!(taken["error"], "that slug is taken");
+  assert_eq!(
+    point(&w, &admin(), "launch", r#"{"slug": "a.b"}"#).0,
+    Status::BadRequest
+  );
+
+  // With the original gone but a pointer left, its slug still names the family.
+  let gone = w.send(&admin(), Method::Delete, "/api/links/launch", None);
+  assert_eq!(gone.status(), Status::NoContent);
+  let again = r#"{"url": "https://example.com/other", "slug": "launch"}"#;
+  assert_eq!(create_status(&w, &admin(), again).0, Status::Conflict);
+}

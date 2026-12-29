@@ -35,6 +35,7 @@ const advanced = $('#advanced');
 const mineTitle = $('#mine-title');
 const scope = $('#scope');
 const allLinks = $<HTMLInputElement>('#all-links');
+const slugInput = $<HTMLInputElement>('#slug');
 const lookup = $('#lookup');
 const lookupForm = $<HTMLFormElement>('#lookup-form');
 const lookupId = $<HTMLInputElement>('#lookup-id');
@@ -47,6 +48,8 @@ let client = createClient();
 // The signed-in person's lonk roles, as the server reports them. They only
 // decide what the page shows; the server checks every request itself.
 let roles: string[] = [];
+// Whether the server lets this person choose a link's slug.
+let customSlugs = false;
 const isAdmin = () => roles.includes('lonk-admin');
 const isReader = () => roles.includes('lonk-reader');
 const canCreate = () => isAdmin() || roles.includes('lonk-user');
@@ -72,6 +75,7 @@ function renderAccount() {
   submit.disabled = user === null;
   form.hidden = !creator;
   advanced.hidden = !creator;
+  slugInput.hidden = !customSlugs;
   intro.textContent = creator
     ? 'Paste a long URL, get a short one — with a QR code.'
     : 'Look up where a short link goes.';
@@ -346,8 +350,10 @@ form.addEventListener('submit', async (e) => {
       url: urlInput.value,
       headers: collectHeaders(),
       ...(expiresIn > 0 ? { expires_in: expiresIn } : {}),
+      ...(customSlugs && slugInput.value ? { slug: slugInput.value } : {}),
     });
     showCreated(link);
+    slugInput.value = '';
     // An older server ignores the request and makes a permanent link.
     if (expiresIn > 0 && !link.expires_at) {
       expiry.hidden = false;
@@ -406,9 +412,12 @@ lookupForm.addEventListener('submit', async (e) => {
 /** Ask the server which roles the signed-in person holds. */
 async function loadRoles() {
   roles = [];
+  customSlugs = false;
   if (!auth?.user()) return;
   try {
-    roles = (await client.whoami()).roles;
+    const me = await client.whoami();
+    roles = me.roles;
+    customSlugs = me.custom_slugs === true;
   } catch (err) {
     if (sessionEnded(err)) return;
     // A server from before roles were reported: everyone signed in creates.

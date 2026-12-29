@@ -35,6 +35,39 @@ pub fn validate_url(input: &str) -> Result<Url, ValidateError> {
   Ok(parsed)
 }
 
+/// Shortest and longest slug a link's creator may choose.
+pub const MIN_SLUG_LEN: usize = 3;
+pub const MAX_SLUG_LEN: usize = 64;
+
+/// Slugs nobody may choose: they are, or could become, paths of the server
+/// itself.
+pub const RESERVED_SLUGS: &[&str] = &["api", "assets", "index", "qr", "status"];
+
+/// Validate a slug chosen by a link's creator (enforced by API and CLI).
+/// Letters, digits, `-` and `_` only: no `.`, so a slug can never be taken
+/// for a file of the web UI. Slugs are case-sensitive, like generated ones.
+pub fn validate_slug(slug: &str) -> Result<(), String> {
+  if !(MIN_SLUG_LEN..=MAX_SLUG_LEN).contains(&slug.len()) {
+    return Err(format!(
+      "a slug must be {MIN_SLUG_LEN} to {MAX_SLUG_LEN} characters (got {})",
+      slug.len()
+    ));
+  }
+  if !slug
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+  {
+    return Err("a slug may contain only letters, digits, '-' and '_'".to_string());
+  }
+  if RESERVED_SLUGS
+    .iter()
+    .any(|reserved| slug.eq_ignore_ascii_case(reserved))
+  {
+    return Err(format!("the slug {slug:?} is reserved"));
+  }
+  Ok(())
+}
+
 /// Maximum header pairs a single link may carry (enforced by API and CLI).
 pub const MAX_HEADERS_PER_LINK: usize = 16;
 
@@ -164,6 +197,27 @@ mod tests {
         validate_header(name, "v").is_err(),
         "accepted denylisted {name}"
       );
+    }
+  }
+
+  #[test]
+  fn slugs_are_short_plain_and_not_reserved() {
+    for ok in ["abc", "Spring-Sale_26", &"a".repeat(64)] {
+      assert!(validate_slug(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+      "",
+      "ab",
+      &"a".repeat(65),
+      "a.b",
+      "a/b",
+      "a b",
+      "caf\u{e9}s",
+      "api",
+      "QR",
+      "Status",
+    ] {
+      assert!(validate_slug(bad).is_err(), "{bad}");
     }
   }
 }

@@ -215,3 +215,24 @@ fn invalid_header_flag_fails_fast_without_config() {
   // config dir untouched proves fail-fast happened before setup/prompt logic
   assert!(!dir.path().join("config.toml").exists());
 }
+
+#[test]
+fn a_bad_slug_is_refused_before_any_network_use() {
+  for (args, why) in [
+    (
+      vec!["--slug", "ab", "https://a.example"],
+      "3 to 64 characters",
+    ),
+    (vec!["--slug", "a.b", "https://a.example"], "only letters"),
+    (vec!["--slug", "status", "https://a.example"], "reserved"),
+    (
+      vec!["--slug", "fine", "https://a.example", "https://b.example"],
+      "exactly one URL",
+    ),
+  ] {
+    let out = lonk().args(&args).output().expect("run lonk");
+    assert_eq!(out.status.code(), Some(1), "{args:?}");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains(why), "{args:?}: {text}");
+  }
+}

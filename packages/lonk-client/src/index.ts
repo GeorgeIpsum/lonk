@@ -7,6 +7,13 @@ export interface CreateLinkRequest {
   /** Seconds from now until the link stops working. Omit for a link that never expires. */
   expires_in?: number;
   /**
+   * The slug to give the link, in place of a generated one: 3 to 64
+   * letters, digits, `-` or `_`. The server decides who may choose (by
+   * default only admins; see `Whoami.custom_slugs`) and rejects with status
+   * 403 otherwise, or 409 if the slug is taken.
+   */
+  slug?: string;
+  /**
    * An opaque JSON object stored with the link. Only `getLink` returns it;
    * nothing a visitor of the short link can see reveals it. Needs a server
    * with auth on. Not a place for secrets: it is stored as plain text.
@@ -42,6 +49,8 @@ export interface CreateLinkRequest {
 export interface CreatePointerRequest {
   /** Seconds from now until the pointer stops working. Omit for one that never expires. */
   expires_in?: number;
+  /** The slug to give the pointer, in place of a generated one. */
+  slug?: string;
 }
 
 export interface LinkResponse {
@@ -129,6 +138,8 @@ export interface Whoami {
   client: string;
   /** Any of `lonk-user`, `lonk-admin`, `lonk-reader`. */
   roles: string[];
+  /** Present and `true` if the caller may choose the slug of a link they create. */
+  custom_slugs?: boolean;
 }
 
 /** One link as `getLink` returns it: a list row plus its metadata. */

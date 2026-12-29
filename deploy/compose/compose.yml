@@ -59,6 +59,7 @@ services:
       # Empty means no limit.
       LONK_MAX_LIVE_POINTERS_DEFAULT: ${LONK_MAX_LIVE_POINTERS_DEFAULT:-}
       LONK_MAX_TOTAL_POINTERS_DEFAULT: ${LONK_MAX_TOTAL_POINTERS_DEFAULT:-}
+      LONK_CUSTOM_SLUGS: ${LONK_CUSTOM_SLUGS:-admin}
     ports:
       - "${LONKD_BIND:-127.0.0.1:8000}:8000"
     volumes:

@@ -108,6 +108,13 @@ pub fn create_link(
     }),
   };
   let body = body.into_inner();
+  let admin = match &access {
+    Access::Open => None,
+    Access::Principal(p) => Some(p.is_admin()),
+  };
+  if let Some(slug) = &body.slug {
+    chosen_slug(slug, settings.custom_slugs, admin)?;
+  }
   let parsed = lonk_core::validate_url(&body.url)
     .map_err(|e| api_error(Status::BadRequest, &e.to_string()))?;
   if body.headers.len() > lonk_core::MAX_HEADERS_PER_LINK {
@@ -182,9 +189,11 @@ pub fn create_link(
     max_live_pointers,
     max_total_pointers,
   };
-  // The slug is drawn before, and independently of, anything in the request.
-  for _ in 0..8 {
-    let id = gen_slug(7);
+  // A generated slug is drawn independently of anything in the request. A
+  // chosen one gets a single try: taken is the caller's answer.
+  let tries = if body.slug.is_some() { 1 } else { 8 };
+  for _ in 0..tries {
+    let id = body.slug.clone().unwrap_or_else(|| gen_slug(7));
     if db
       .insert_with(&id, parsed.as_str(), &headers_json, owner, extras)
       .map_err(db_error)?
@@ -208,10 +217,34 @@ pub fn create_link(
       return Ok(status::Created::new(resp.short_url.clone()).body(Json(resp)));
     }
   }
+  if body.slug.is_some() {
+    return Err(slug_taken());
+  }
   Err(api_error(
     Status::InternalServerError,
     "could not allocate a unique id",
   ))
+}
+
+fn slug_taken() -> ApiError {
+  api_error(Status::Conflict, "that slug is taken")
+}
+
+/// Whether the caller may give a link the slug they ask for. `admin` is
+/// `None` when auth is off.
+fn chosen_slug(slug: &str, policy: crate::SlugPolicy, admin: Option<bool>) -> Result<(), ApiError> {
+  if !policy.allows(admin) {
+    return Err(api_error(
+      Status::Forbidden,
+      match policy {
+        crate::SlugPolicy::Admin if admin.is_some() => {
+          "choosing a slug requires the lonk-admin role"
+        }
+        _ => "this server does not let you choose a slug",
+      },
+    ));
+  }
+  lonk_core::validate_slug(slug).map_err(|e| api_error(Status::BadRequest, &e))
 }
 
 /// The limit a new link stores: what the request says, else the server's
@@ -492,6 +525,7 @@ pub fn get_link(
 pub fn create_pointer(
   db: &State<Db>,
   auth: &State<Auth>,
+  settings: &State<Settings>,
   gate: Gate,
   id: &str,
   body: Json<CreatePointerReq>,
@@ -514,17 +548,22 @@ pub fn create_pointer(
     }
     None => None,
   };
+  if let Some(slug) = &body.slug {
+    chosen_slug(slug, settings.custom_slugs, Some(true))?;
+  }
   let owner = Owner {
     sub: &who.sub,
     client: &who.client_id,
   };
-  for _ in 0..8 {
-    let new_id = gen_slug(7);
+  let tries = if body.slug.is_some() { 1 } else { 8 };
+  for _ in 0..tries {
+    let new_id = body.slug.clone().unwrap_or_else(|| gen_slug(7));
     let refusal = match db
       .insert_pointer(&new_id, id, owner, expires_at)
       .map_err(db_error)?
     {
       Pointed::Made => None,
+      Pointed::IdTaken if body.slug.is_some() => return Err(slug_taken()),
       Pointed::IdTaken => continue,
       Pointed::Missing => return Err(not_found()),
       Pointed::NotPointable => Some("this link does not allow pointers"),
@@ -565,6 +604,7 @@ pub fn create_pointer(
 #[rocket::get("/api/whoami")]
 pub fn whoami(
   auth: &State<Auth>,
+  settings: &State<Settings>,
   gate: Result<ReadAccess, AuthError>,
 ) -> Result<NoStore<Json<Whoami>>, ApiError> {
   let Access::Principal(who) = admit(gate.map(|read| read.0), auth)? else {
@@ -576,6 +616,7 @@ pub fn whoami(
     lonkd_auth::ROLE_READER,
   ];
   Ok(NoStore(Json(Whoami {
+    custom_slugs: who.can_manage() && settings.custom_slugs.allows(Some(who.is_admin())),
     roles: lonk_roles
       .iter()
       .filter(|role| who.roles.iter().any(|held| held == *role))

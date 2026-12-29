@@ -27,6 +27,7 @@ single SQLite file.
 | `LONK_POINTABLE_DEFAULT` | Whether a link created without a `pointable` member allows [pointers](#post-apilinksidpointers): `true` or `false`. | `false` |
 | `LONK_MAX_LIVE_POINTERS_DEFAULT` | The most pointers a pointable link may have live at once, when its creator does not say (see [Pointer limits](#pointer-limits)). From `1` to `65535`. | unset (no limit) |
 | `LONK_MAX_TOTAL_POINTERS_DEFAULT` | Likewise for the most pointers ever made for it, live or not. | unset (no limit) |
+| `LONK_CUSTOM_SLUGS` | Who may [choose a link's slug](#choosing-the-slug): `off`, `admin` (only `lonk-admin`) or `user` (anyone who may create links). With auth off there are no admins, so `admin` means nobody. | `admin` |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
@@ -71,7 +72,8 @@ Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in
 are covered under [Metadata](#metadata) and
 [Telling the destination which link was used](#telling-the-destination-which-link-was-used),
 and `pointable`, `max_live_pointers` and `max_total_pointers` under
-[Pointers](#post-apilinksidpointers).
+[Pointers](#post-apilinksidpointers). `slug` is covered under
+[Choosing the slug](#choosing-the-slug).
 
 Without headers:
 
@@ -96,6 +98,32 @@ curl -s -X POST http://127.0.0.1:8000/api/links \
 ```json
 {"id":"tm5kE5M","url":"https://example.com/a","short_url":"/tm5kE5M","qr_url":"/tm5kE5M/qr","headers":[["Set-Cookie","seen=1; Path=/"],["Cache-Control","no-store"]]}
 ```
+
+#### Choosing the slug
+
+A link normally gets a generated 7-character slug. `"slug"` asks for a
+particular one:
+
+```json
+{"url": "https://example.com/spring", "slug": "spring-sale"}
+```
+
+- **Who may.** Set by [`LONK_CUSTOM_SLUGS`](#environment-variables): by
+  default only admins. Anyone else gets `403`, and no link is made.
+  [`GET /api/whoami`](auth.md#what-each-role-sees-in-the-web-ui) reports
+  `"custom_slugs": true` to callers who may.
+- **What is allowed.** 3 to 64 characters from `A-Z a-z 0-9 - _`. Slugs
+  are case-sensitive, like generated ones: `Sale` and `sale` are two
+  links. `api`, `assets`, `index`, `qr` and `status` are reserved in any
+  case. Anything else is `400`.
+- **Taken.** `409`, `{"error":"that slug is taken"}`, if a link has the
+  slug, or if it still names a [family of pointers](#pointer-limits)
+  whose original was deleted.
+- **Pointers.** [`POST /api/links/<id>/pointers`](#post-apilinksidpointers)
+  takes `"slug"` the same way.
+- **Afterwards.** The slug cannot be changed, and deleting the link frees
+  it for anyone allowed to choose slugs. A link that has expired still
+  holds its slug until it is deleted.
 
 #### Expiry
 

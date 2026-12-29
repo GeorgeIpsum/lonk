@@ -19,6 +19,31 @@ pub struct Settings {
   /// pointers live at once, and the most ever made. `None` is no limit.
   pub max_live_pointers_default: Option<u16>,
   pub max_total_pointers_default: Option<u16>,
+  /// Who may choose a link's slug.
+  pub custom_slugs: SlugPolicy,
+}
+
+/// Who may choose the slug of a link they create, instead of getting a
+/// generated one.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SlugPolicy {
+  Off,
+  /// Admins only. With auth off there are none, so this is `Off`.
+  #[default]
+  Admin,
+  /// Anyone who may create a link.
+  User,
+}
+
+impl SlugPolicy {
+  /// `admin`: whether the caller is one; `None` when auth is off.
+  pub fn allows(self, admin: Option<bool>) -> bool {
+    match self {
+      SlugPolicy::Off => false,
+      SlugPolicy::Admin => admin == Some(true),
+      SlugPolicy::User => true,
+    }
+  }
 }
 
 impl Default for Settings {
@@ -29,6 +54,7 @@ impl Default for Settings {
       pointable_default: false,
       max_live_pointers_default: None,
       max_total_pointers_default: None,
+      custom_slugs: SlugPolicy::default(),
     }
   }
 }
@@ -68,6 +94,18 @@ impl Settings {
     }
     settings.max_live_pointers_default = limit_default(&get, "LONK_MAX_LIVE_POINTERS_DEFAULT")?;
     settings.max_total_pointers_default = limit_default(&get, "LONK_MAX_TOTAL_POINTERS_DEFAULT")?;
+    if let Some(raw) = get("LONK_CUSTOM_SLUGS") {
+      settings.custom_slugs = match raw.trim().to_ascii_lowercase().as_str() {
+        "off" => SlugPolicy::Off,
+        "admin" | "" => SlugPolicy::Admin,
+        "user" => SlugPolicy::User,
+        _ => {
+          return Err(format!(
+            "LONK_CUSTOM_SLUGS must be off, admin or user (got {raw:?})"
+          ))
+        }
+      };
+    }
     Ok(settings)
   }
 }
@@ -149,7 +187,7 @@ fn binds_loopback_only(rocket: &Rocket<Build>) -> bool {
 
 #[cfg(test)]
 mod tests {
-  use super::Settings;
+  use super::{Settings, SlugPolicy};
 
   fn from(pairs: &'static [(&'static str, &'static str)]) -> Result<Settings, String> {
     Settings::from_lookup(|name| {
@@ -204,6 +242,17 @@ mod tests {
     // Empty is unset, which is how Compose passes a variable left blank.
     let blank = from(&[("LONK_MAX_LIVE_POINTERS_DEFAULT", " ")]).unwrap();
     assert_eq!(blank.max_live_pointers_default, None);
+    assert_eq!(Settings::default().custom_slugs, SlugPolicy::Admin);
+    for (raw, policy) in [
+      ("off", SlugPolicy::Off),
+      ("Admin", SlugPolicy::Admin),
+      ("user", SlugPolicy::User),
+    ] {
+      let settings = from(Box::leak(Box::new([("LONK_CUSTOM_SLUGS", raw)]))).unwrap();
+      assert_eq!(settings.custom_slugs, policy);
+    }
+    assert!(from(&[("LONK_CUSTOM_SLUGS", "everyone")]).is_err());
+    assert!(!SlugPolicy::Admin.allows(None) && SlugPolicy::User.allows(None));
     assert!(!Settings::default().pointable_default);
     assert!(
       from(&[("LONK_POINTABLE_DEFAULT", "true")])

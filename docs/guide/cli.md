@@ -154,6 +154,20 @@ fails partway through (e.g. the server rejects the third of five URLs)
 stops there — the short links already printed for the first two were
 already created.
 
+### Choosing the slug (`--slug`)
+
+```bash
+lonk --slug spring-sale https://example.com/spring
+# http://127.0.0.1:8000/spring-sale
+```
+
+`--slug` takes exactly one URL. The name is 3 to 64 letters, digits, `-`
+or `_`, and is case-sensitive. The server decides who may choose: by
+default only admins (see [Choosing the slug](server.md#choosing-the-slug)).
+If you may not, or the slug is taken or reserved, nothing is created and
+the server's reason is printed, exit `1`. `lonk point --slug NAME <link>`
+names a new pointer the same way.
+
 ## Expiring links
 
 ```bash
