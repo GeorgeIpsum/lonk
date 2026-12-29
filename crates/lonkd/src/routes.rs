@@ -442,18 +442,18 @@ pub fn valid_url(body: Json<CreateLinkReq>) -> Json<ValidResp> {
 /// Live destination check: (alive, final http status if any, transport error if any).
 /// HEAD with a one-shot GET retry on 405/501; <=5 redirects; 5s timeout; alive = final 2xx.
 fn check_destination(url: &str) -> (bool, Option<u16>, Option<String>) {
-  let agent = ureq::AgentBuilder::new()
-    .redirects(5)
-    .timeout(std::time::Duration::from_secs(5))
-    .build();
+  let agent = lonkd_auth::http::agent(std::time::Duration::from_secs(5), 5, false);
   let result = match agent.head(url).call() {
-    Err(ureq::Error::Status(405 | 501, _)) => agent.get(url).call(),
+    Ok(resp) if matches!(resp.status().as_u16(), 405 | 501) => agent.get(url).call(),
     other => other,
   };
   match result {
-    Ok(resp) => (resp.status() / 100 == 2, Some(resp.status()), None),
-    Err(ureq::Error::Status(code, _)) => (false, Some(code), None),
-    Err(ureq::Error::Transport(t)) => (false, None, Some(t.to_string())),
+    Ok(resp) => (
+      resp.status().is_success(),
+      Some(resp.status().as_u16()),
+      None,
+    ),
+    Err(e) => (false, None, Some(e.to_string())),
   }
 }
 

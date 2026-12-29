@@ -13,5 +13,7 @@ jsonwebtoken = "9"
 ring = "0.17"
 base64 = "0.23"
 serde_json = "1"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+# The TLS provider ureq 2 used; ureq 3 leaves the choice to us.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 url = "2"

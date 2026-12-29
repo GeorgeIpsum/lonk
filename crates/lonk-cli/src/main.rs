@@ -861,24 +861,19 @@ fn call(
   method: &str,
   path: &str,
   body: Option<&serde_json::Value>,
-) -> Result<ureq::Response, CallError> {
+) -> Result<net::Response, CallError> {
   let url = format!("{}{path}", target.base);
   let mut retried = false;
   loop {
-    let mut req = target.agent.request(method, &url);
-    if let Some(session) = &target.session {
-      for (name, value) in session.headers(method, &url).map_err(CallError::Other)? {
-        req = req.set(name, &value);
-      }
-    }
-    let result = match body {
-      Some(body) => req.send_json(body),
-      None => req.call(),
+    let headers = match &target.session {
+      Some(session) => session.headers(method, &url).map_err(CallError::Other)?,
+      None => Vec::new(),
     };
-    let (code, resp) = match result {
+    let payload = body.map_or(net::Payload::None, net::Payload::Json);
+    let (code, resp) = match net::send(&target.agent, method, &url, &headers, payload) {
       Ok(resp) => return Ok(resp),
-      Err(ureq::Error::Transport(t)) => return Err(CallError::Other(t.to_string())),
-      Err(ureq::Error::Status(code, resp)) => (code, resp),
+      Err(net::Error::Transport(why)) => return Err(CallError::Other(why)),
+      Err(net::Error::Status(code, resp)) => (code, resp),
     };
     if code == 401 {
       match &target.session {
@@ -1182,7 +1177,7 @@ fn run_show(target: &str, profile: Option<&str>) -> i32 {
       // Re-serialised, so control characters in metadata stay escaped.
       let printed = resp
         .into_json::<serde_json::Value>()
-        .and_then(|body| Ok(serde_json::to_string_pretty(&body)?));
+        .and_then(|body| serde_json::to_string_pretty(&body).map_err(|e| e.to_string()));
       match printed {
         Ok(json) => {
           println!("{json}");
