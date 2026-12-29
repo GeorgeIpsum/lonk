@@ -24,6 +24,19 @@ export interface CreateLinkRequest {
    * changed afterwards.
    */
   pointable?: boolean;
+  /**
+   * The most pointers to this link that may be live at once, from 1 to
+   * 65535, counting pointers made from its pointers. `null` for no limit;
+   * omit for the server's default. Only for a link that is `pointable`.
+   * Cannot be changed afterwards.
+   */
+  max_live_pointers?: number | null;
+  /**
+   * The most pointers to this link that may ever be made, live or not.
+   * Same values as `max_live_pointers`. Expired and deleted pointers still
+   * count, so this bounds how many times the link can be refreshed.
+   */
+  max_total_pointers?: number | null;
 }
 
 export interface CreatePointerRequest {
@@ -47,6 +60,10 @@ export interface LinkResponse {
   pointable?: boolean;
   /** For a pointer: the slug of the link it was copied from, which may no longer exist. */
   points_to?: string;
+  /** The most pointers to this link's original that may be live at once. Absent: no limit. */
+  max_live_pointers?: number;
+  /** The most pointers to this link's original that may ever be made. Absent: no limit. */
+  max_total_pointers?: number;
 }
 
 export interface ValidResponse {
@@ -83,6 +100,10 @@ export interface LinkSummary {
   pointable?: boolean;
   /** For a pointer: the slug of the link it was copied from, which may no longer exist. */
   points_to?: string;
+  /** The most pointers to this link's original that may be live at once. Absent: no limit. */
+  max_live_pointers?: number;
+  /** The most pointers to this link's original that may ever be made. Absent: no limit. */
+  max_total_pointers?: number;
 }
 
 /** The caller as the server sees them, from `whoami`. */
@@ -101,6 +122,19 @@ export interface LinkDetail extends LinkSummary {
    * are serving before relying on it: anyone can put any slug there.
    */
   metadata?: Record<string, unknown>;
+  /**
+   * How many pointers the link's original has. Sent to admins only, and
+   * only for a link that allows pointers.
+   */
+  pointers?: PointerCounts;
+}
+
+/** Pointers to one original, counting pointers made from its pointers. */
+export interface PointerCounts {
+  /** Existing and not expired. */
+  live: number;
+  /** Ever made, including expired and deleted ones. */
+  total: number;
 }
 
 export interface ListLinksOptions {

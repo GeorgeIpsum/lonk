@@ -4,6 +4,7 @@ import {
   LonkError,
   type HeaderPair,
   type LinkDetail,
+  type PointerCounts,
   type LinkResponse,
   type LinkSummary,
 } from 'lonk-client';
@@ -120,9 +121,13 @@ function showCreated(link: LinkResponse) {
  * Admin only: make a new link that takes over from link `id`, with an
  * expiry chosen here (the same choices as the main form).
  */
-function pointerControls(id: string): HTMLElement {
+function pointerControls(id: string, full?: string): HTMLElement {
   const box = document.createElement('span');
   box.className = 'pointer';
+  if (full) {
+    box.textContent = full;
+    return box;
+  }
   const lifetime = expires.cloneNode(true) as HTMLSelectElement;
   lifetime.removeAttribute('id');
   lifetime.value = '';
@@ -150,6 +155,27 @@ function pointerControls(id: string): HTMLElement {
   return box;
 }
 
+/** "1 live of 3, 2 made of 10": what a link's pointer limits leave. */
+function pointerUsage(detail: LinkDetail, used: PointerCounts): string {
+  const of = (max?: number) => (max === undefined ? ' (no limit)' : ` of ${max}`);
+  return (
+    `${used.live} live${of(detail.max_live_pointers)}, ` +
+    `${used.total} made${of(detail.max_total_pointers)}`
+  );
+}
+
+/** Why no further pointer can be made, if that is so. The server decides; this saves a refusal. */
+function limitReached(detail: LinkDetail, used?: PointerCounts): string | undefined {
+  if (!used) return undefined;
+  if (detail.max_total_pointers !== undefined && used.total >= detail.max_total_pointers) {
+    return 'None: every pointer this link allows has been made';
+  }
+  if (detail.max_live_pointers !== undefined && used.live >= detail.max_live_pointers) {
+    return 'None until a live pointer expires or is deleted';
+  }
+  return undefined;
+}
+
 /**
  * One link, in full. Metadata is shown to admins only, and always as text:
  * it is whatever the link's creator stored.
@@ -174,7 +200,11 @@ function renderDetail(detail: LinkDetail): HTMLElement {
   if (detail.points_to) list.append(...row('Pointer to', detail.points_to));
   if (isAdmin()) {
     list.append(...row('Allows pointers', detail.pointable ? 'Yes' : 'No'));
-    if (detail.pointable) list.append(...row('New pointer', pointerControls(detail.id)));
+    if (detail.pointable) {
+      const used = detail.pointers;
+      if (used) list.append(...row('Pointers', pointerUsage(detail, used)));
+      list.append(...row('New pointer', pointerControls(detail.id, limitReached(detail, used))));
+    }
     if (detail.metadata === undefined) {
       list.append(...row('Metadata', 'None'));
     } else {
