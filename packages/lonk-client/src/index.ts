@@ -4,6 +4,8 @@ export type HeaderPair = [name: string, value: string];
 export interface CreateLinkRequest {
   url: string;
   headers?: HeaderPair[];
+  /** Seconds from now until the link stops working. Omit for a link that never expires. */
+  expires_in?: number;
 }
 
 export interface LinkResponse {
@@ -12,6 +14,8 @@ export interface LinkResponse {
   short_url: string;
   qr_url: string;
   headers: HeaderPair[];
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. Absent on a link that never expires. */
+  expires_at?: string;
 }
 
 export interface ValidResponse {
@@ -38,6 +42,10 @@ export interface LinkSummary {
   owner_sub?: string;
   /** OAuth client the creator used. */
   owner_client?: string;
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. Absent on a link that never expires. */
+  expires_at?: string;
+  /** Present and `true` once the link has passed `expires_at` and no longer redirects. */
+  expired?: boolean;
 }
 
 export interface ListLinksOptions {

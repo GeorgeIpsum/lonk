@@ -29,6 +29,10 @@ pub struct Profile {
   pub client_cert: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub client_key: Option<String>,
+  /// How long links made with this profile live unless `--expires` says
+  /// otherwise, e.g. "30d". Absent: they never expire.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires: Option<String>,
 }
 
 impl Profile {
@@ -41,6 +45,7 @@ impl Profile {
       ca_cert: None,
       client_cert: None,
       client_key: None,
+      expires: None,
     }
   }
 
@@ -111,6 +116,7 @@ mod tests {
         ca_cert: Some("/etc/lonk/ca.pem".into()),
         client_cert: Some("/etc/lonk/client.pem".into()),
         client_key: Some("/etc/lonk/client.key".into()),
+        expires: Some("30d".into()),
       },
     );
     cfg.save(&path).unwrap();

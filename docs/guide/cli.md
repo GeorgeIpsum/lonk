@@ -36,6 +36,17 @@ The base URL is validated (must parse as `http://`/`https://`, and must
 not carry a query string or fragment) and trimmed of a trailing slash
 before saving.
 
+**Default expiry:** links are permanent unless you say otherwise. To give
+every link made with a profile a lifetime, set a default on it:
+
+```bash
+lonk setup --expires 30d          # existing profile: no need to repeat the URL
+lonk setup --expires never        # back to permanent links
+```
+
+See [Expiring links](#expiring-links) for the duration format and for
+overriding the default per link.
+
 **Private CA:** if the server's certificate is signed by a CA your system
 doesn't know, name it once and the profile trusts it for the server and for
 its token issuer:
@@ -109,6 +120,27 @@ the list aborts the whole run before anything is created; a request that
 fails partway through (e.g. the server rejects the third of five URLs)
 stops there — the short links already printed for the first two were
 already created.
+
+## Expiring links
+
+```bash
+lonk --expires 7d https://example.com/a
+```
+
+makes a link that stops working after seven days: from then on it answers
+`404`, as if it had never existed. Durations are a whole number and a
+unit: `s`, `m`, `h`, `d` or `w` (`90s`, `30m`, `12h`, `7d`, `2w`), up to
+ten years. The flag applies to every URL in the invocation, and a bad
+duration is rejected before anything is created.
+
+Without `--expires`, the profile's default applies if it has one (see
+[Setup](#setup)); otherwise the link is permanent. `--expires never` makes
+a permanent link despite a default. An expiry cannot be changed once the
+link exists.
+
+If the server is too old to know about expiry, `lonk` says so and exits
+`2` rather than leave you with a permanent link you believe is temporary;
+the link it names was still created.
 
 ## Custom response headers (`-H`)
 
@@ -252,16 +284,20 @@ lonk rm Ab3dEf9 https://s.example.com/Zz9yXw8
 ```
 
 `list` prints the links you created, newest first, one per line and
-tab-separated: short URL, destination, creation time (UTC).
+tab-separated: short URL, destination, creation time (UTC), expiry time
+(UTC, or `-` for a permanent link).
 
 ```
-https://s.example.com/Zz9yXw8	https://example.com/second	2026-01-02 03:04:05
-https://s.example.com/Ab3dEf9	https://example.com/first	2026-01-02 03:04:01
+https://s.example.com/Zz9yXw8	https://example.com/second	2026-01-02 03:04:05	2026-01-09 03:04:05
+https://s.example.com/Ab3dEf9	https://example.com/first	2026-01-02 03:04:01	-
 ```
+
+A link past its expiry stays in the list with ` (expired)` after the time,
+until you `rm` it.
 
 - `--limit N` stops after `N` links (default 100).
 - `--all` lists every link on the server and `--owner <sub>` one owner's
-  links; both need the admin role and add a fourth column with the owning
+  links; both need the admin role and add a fifth column with the owning
   client's name (`-` for links created before authentication was on).
 
 `rm` deletes links by slug or short URL and prints `deleted <slug>` for

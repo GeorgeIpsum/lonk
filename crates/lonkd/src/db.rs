@@ -34,7 +34,39 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 2 {
+    // 2: link expiry, in unix seconds. NULL (every existing row) is never.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN expires_at INTEGER;
+       PRAGMA user_version = 2;
+       COMMIT;",
+    )?;
+  }
   Ok(())
+}
+
+/// Now, in unix seconds.
+pub fn now() -> i64 {
+  std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// A link as its owner or an admin sees it, expired or not.
+#[derive(Debug, PartialEq)]
+pub struct Managed {
+  pub url: String,
+  /// `None` if unowned.
+  pub owner_sub: Option<String>,
+  pub expired: bool,
+}
+
+// Matches rows that still redirect; ?N is the current time.
+macro_rules! live {
+  ($n:literal) => {
+    concat!("(expires_at IS NULL OR expires_at > ?", $n, ")")
+  };
 }
 
 impl Db {
@@ -55,42 +87,52 @@ impl Db {
 
   /// Returns Ok(false) if `id` already exists. `headers_json` is a JSON array
   /// of [name, value] pairs (already validated by the caller). `owner` is
-  /// `None` when auth is off.
+  /// `None` when auth is off. `expires_at` is unix seconds; `None` is never.
   pub fn insert(
     &self,
     id: &str,
     url: &str,
     headers_json: &str,
     owner: Option<Owner<'_>>,
+    expires_at: Option<i64>,
   ) -> rusqlite::Result<bool> {
     let conn = self.0.lock().unwrap();
     let n = conn.execute(
-      "INSERT OR IGNORE INTO links (id, url, created_at, headers, owner_sub, owner_client)
-       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5)",
+      "INSERT OR IGNORE INTO links
+         (id, url, created_at, headers, owner_sub, owner_client, expires_at)
+       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6)",
       rusqlite::params![
         id,
         url,
         headers_json,
         owner.map(|o| o.sub),
-        owner.map(|o| o.client)
+        owner.map(|o| o.client),
+        expires_at
       ],
     )?;
     Ok(n == 1)
   }
 
-  /// A link's destination and its owner's subject id (`None` if unowned).
-  pub fn get_url_owner(&self, id: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+  /// A link for managing (probing, deleting), whether or not it has expired.
+  pub fn get_managed(&self, id: &str) -> rusqlite::Result<Option<Managed>> {
     let conn = self.0.lock().unwrap();
     conn
       .query_row(
-        "SELECT url, owner_sub FROM links WHERE id = ?1",
+        "SELECT url, owner_sub, expires_at FROM links WHERE id = ?1",
         [id],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| {
+          Ok(Managed {
+            url: row.get(0)?,
+            owner_sub: row.get(1)?,
+            expired: row.get::<_, Option<i64>>(2)?.is_some_and(|at| at <= now()),
+          })
+        },
       )
       .optional()
   }
 
-  /// Newest first. `before` is the id of the last row of the previous page.
+  /// Newest first, expired links included (marked as such). `before` is the
+  /// id of the last row of the previous page.
   pub fn list(
     &self,
     filter: ListFilter<'_>,
@@ -103,12 +145,14 @@ impl Db {
     };
     let conn = self.0.lock().unwrap();
     let mut stmt = conn.prepare(
-      "SELECT id, url, created_at, headers, owner_sub, owner_client FROM links
+      "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
        ORDER BY rowid DESC LIMIT ?3",
     )?;
+    let now = now();
     let rows = stmt.query_map(rusqlite::params![owner, before, limit], |row| {
+      let expires_at: Option<i64> = row.get(6)?;
       Ok(LinkSummary {
         id: row.get(0)?,
         url: row.get(1)?,
@@ -116,6 +160,8 @@ impl Db {
         headers: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
         owner_sub: row.get(4)?,
         owner_client: row.get(5)?,
+        expires_at: expires_at.map(lonk_core::expiry::format_utc),
+        expired: expires_at.is_some_and(|at| at <= now),
       })
     })?;
     rows.collect()
@@ -127,21 +173,28 @@ impl Db {
     Ok(conn.execute("DELETE FROM links WHERE id = ?1", [id])? == 1)
   }
 
+  /// The destination of a link that still redirects.
   pub fn get_url(&self, id: &str) -> rusqlite::Result<Option<String>> {
     let conn = self.0.lock().unwrap();
     conn
-      .query_row("SELECT url FROM links WHERE id = ?1", [id], |row| {
-        row.get(0)
-      })
+      .query_row(
+        concat!("SELECT url FROM links WHERE id = ?1 AND ", live!(2)),
+        rusqlite::params![id, now()],
+        |row| row.get(0),
+      )
       .optional()
   }
 
+  /// Destination and response headers of a link that still redirects.
   pub fn get_link(&self, id: &str) -> rusqlite::Result<Option<(String, Vec<(String, String)>)>> {
     let conn = self.0.lock().unwrap();
     let row = conn
       .query_row(
-        "SELECT url, headers FROM links WHERE id = ?1",
-        [id],
+        concat!(
+          "SELECT url, headers FROM links WHERE id = ?1 AND ",
+          live!(2)
+        ),
+        rusqlite::params![id, now()],
         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
       )
       .optional()?;
@@ -168,7 +221,7 @@ mod tests {
   fn insert_then_get_roundtrip() {
     let db = Db::open(":memory:").unwrap();
     assert!(db
-      .insert("abc1234", "https://example.com/", "[]", None)
+      .insert("abc1234", "https://example.com/", "[]", None, None)
       .unwrap());
     assert_eq!(
       db.get_url("abc1234").unwrap(),
@@ -186,10 +239,10 @@ mod tests {
   fn insert_duplicate_id_returns_false() {
     let db = Db::open(":memory:").unwrap();
     assert!(db
-      .insert("abc1234", "https://example.com/", "[]", None)
+      .insert("abc1234", "https://example.com/", "[]", None, None)
       .unwrap());
     assert!(!db
-      .insert("abc1234", "https://other.example/", "[]", None)
+      .insert("abc1234", "https://other.example/", "[]", None, None)
       .unwrap());
     // original mapping is untouched
     assert_eq!(
@@ -210,7 +263,7 @@ mod tests {
     let db = Db::open(":memory:").unwrap();
     let headers = r#"[["Set-Cookie","a=1"],["Set-Cookie","b=2"],["X-Demo","x"]]"#;
     assert!(db
-      .insert("abc1234", "https://example.com/", headers, None)
+      .insert("abc1234", "https://example.com/", headers, None, None)
       .unwrap());
     let (url, parsed) = db.get_link("abc1234").unwrap().unwrap();
     assert_eq!(url, "https://example.com/");
@@ -258,8 +311,12 @@ mod tests {
       // Twice: the second open must be a no-op, not a failed ALTER.
       let db = Db::open(path).unwrap();
       assert_eq!(
-        db.get_url_owner("old0001").unwrap(),
-        Some(("https://old.example/".to_string(), None))
+        db.get_managed("old0001").unwrap(),
+        Some(Managed {
+          url: "https://old.example/".to_string(),
+          owner_sub: None,
+          expired: false,
+        })
       );
       let version: i64 = db
         .0
@@ -267,11 +324,11 @@ mod tests {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-      assert_eq!(version, 1);
+      assert_eq!(version, 2);
     }
     let db = Db::open(path).unwrap();
     assert!(db
-      .insert("new0001", "https://new.example/", "[]", Some(ALICE))
+      .insert("new0001", "https://new.example/", "[]", Some(ALICE), None)
       .unwrap());
     assert_eq!(
       ids(&db.list(ListFilter::All, None, 10).unwrap()),
@@ -282,17 +339,18 @@ mod tests {
   #[test]
   fn insert_records_owner_and_list_filters_by_it() {
     let db = Db::open(":memory:").unwrap();
-    db.insert("a000001", "https://a.example/1", "[]", Some(ALICE))
+    db.insert("a000001", "https://a.example/1", "[]", Some(ALICE), None)
       .unwrap();
-    db.insert("b000001", "https://b.example/1", "[]", Some(BOB))
+    db.insert("b000001", "https://b.example/1", "[]", Some(BOB), None)
       .unwrap();
-    db.insert("n000001", "https://n.example/1", "[]", None)
+    db.insert("n000001", "https://n.example/1", "[]", None, None)
       .unwrap();
     db.insert(
       "a000002",
       "https://a.example/2",
       r#"[["X-A","1"]]"#,
       Some(ALICE),
+      None,
     )
     .unwrap();
 
@@ -307,7 +365,11 @@ mod tests {
     assert_eq!(all[1].owner_sub, None);
 
     assert_eq!(
-      db.get_url_owner("b000001").unwrap().unwrap().1.as_deref(),
+      db.get_managed("b000001")
+        .unwrap()
+        .unwrap()
+        .owner_sub
+        .as_deref(),
       Some("sub-bob")
     );
     assert!(db
@@ -325,6 +387,7 @@ mod tests {
         "https://a.example/",
         "[]",
         Some(ALICE),
+        None,
       )
       .unwrap();
     }
@@ -341,14 +404,56 @@ mod tests {
   #[test]
   fn delete_removes_only_that_link() {
     let db = Db::open(":memory:").unwrap();
-    db.insert("a000001", "https://a.example/", "[]", Some(ALICE))
+    db.insert("a000001", "https://a.example/", "[]", Some(ALICE), None)
       .unwrap();
-    db.insert("a000002", "https://a.example/", "[]", Some(ALICE))
+    db.insert("a000002", "https://a.example/", "[]", Some(ALICE), None)
       .unwrap();
     assert!(db.delete("a000001").unwrap());
     assert!(!db.delete("a000001").unwrap());
     assert_eq!(db.get_url("a000001").unwrap(), None);
     assert!(db.get_url("a000002").unwrap().is_some());
+  }
+
+  #[test]
+  fn expired_links_stop_redirecting_but_stay_manageable() {
+    let db = Db::open(":memory:").unwrap();
+    let url = "https://a.example/";
+    db.insert("never01", url, "[]", Some(ALICE), None).unwrap();
+    db.insert("later01", url, "[]", Some(ALICE), Some(now() + 3600))
+      .unwrap();
+    db.insert("past001", url, "[]", Some(ALICE), Some(now() - 1))
+      .unwrap();
+    // Expiring this very second counts as expired.
+    db.insert("now0001", url, "[]", Some(ALICE), Some(now()))
+      .unwrap();
+
+    for live in ["never01", "later01"] {
+      assert!(db.get_url(live).unwrap().is_some(), "{live}");
+      assert!(db.get_link(live).unwrap().is_some(), "{live}");
+      assert!(!db.get_managed(live).unwrap().unwrap().expired, "{live}");
+    }
+    for dead in ["past001", "now0001"] {
+      assert_eq!(db.get_url(dead).unwrap(), None, "{dead}");
+      assert_eq!(db.get_link(dead).unwrap(), None, "{dead}");
+      assert!(db.get_managed(dead).unwrap().unwrap().expired, "{dead}");
+    }
+
+    let rows = db.list(ListFilter::Owner("sub-alice"), None, 10).unwrap();
+    assert_eq!(ids(&rows), ["now0001", "past001", "later01", "never01"]);
+    assert_eq!(
+      rows.iter().map(|r| r.expired).collect::<Vec<_>>(),
+      [true, true, false, false]
+    );
+    assert_eq!(rows[3].expires_at, None);
+    assert_eq!(
+      rows[2].expires_at.as_ref().unwrap().len(),
+      rows[2].created_at.len()
+    );
+
+    // An expired link can still be deleted, and its slug is not handed out
+    // again while the row exists.
+    assert!(!db.insert("past001", url, "[]", None, None).unwrap());
+    assert!(db.delete("past001").unwrap());
   }
 
   #[test]

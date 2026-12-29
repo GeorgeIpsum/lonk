@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 const PORT_AUTH: u16 = 8921;
 const PORT_OPEN: u16 = 8922;
 const PORT_PEOPLE: u16 = 8924;
+const PORT_EXPIRY: u16 = 8925;
 
 struct ServerGuard(Child);
 
@@ -607,4 +608,76 @@ fn browser_login_end_to_end() {
   cli.ok(&["logout"]);
   assert!(!config().contains("interactive"), "{}", config());
   assert!(config().contains(&base), "{}", config());
+}
+
+#[test]
+fn expiry_from_the_flag_and_from_the_profile_default() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_EXPIRY, Some(&issuer.url));
+  let base = base(PORT_EXPIRY);
+  let cli = Cli::new();
+  cli.ok(&["setup", &base]);
+  cli.ok(&["keygen"]);
+  cli.ok(&["login", "--client-id", "build-server"]);
+  let config = || std::fs::read_to_string(cli.dir.path().join("config.toml")).unwrap();
+  // The expiry column of the newest link in `lonk list`.
+  let newest_expiry = || {
+    let listed = cli.ok(&["list"]);
+    let fields: Vec<&str> = listed.lines().next().unwrap().split('\t').collect();
+    assert_eq!(fields.len(), 4, "{listed}");
+    fields[3].to_string()
+  };
+  let is_timestamp = |s: &str| s.len() == "2026-01-02 03:04:05".len() && s.starts_with("20");
+
+  // No default: links never expire unless asked.
+  cli.ok(&["https://example.com/forever"]);
+  assert_eq!(newest_expiry(), "-");
+  cli.ok(&["--expires", "7d", "https://example.com/week"]);
+  assert!(is_timestamp(&newest_expiry()), "{}", newest_expiry());
+
+  // A bad duration is caught before anything is created.
+  let err = cli.fails(&["--expires", "soon", "https://example.com/bad"], 1);
+  assert!(err.contains("invalid duration"), "{err}");
+  let err = cli.fails(&["setup", "--expires", "7"], 1);
+  assert!(err.contains("invalid duration"), "{err}");
+  assert!(!cli.ok(&["list"]).contains("example.com/bad"));
+
+  // A profile default, set without repeating the URL and without ending
+  // the login.
+  let out = cli.run(&["setup", "--expires", "30d"]);
+  let stderr = String::from_utf8(out.stderr).unwrap();
+  assert_eq!(out.status.code(), Some(0), "{stderr}");
+  assert!(stderr.contains("expire after 30d"), "{stderr}");
+  assert!(config().contains("expires = \"30d\""), "{}", config());
+  assert!(config().contains("client_id"), "{}", config());
+  cli.ok(&["https://example.com/by-default"]);
+  let by_default = newest_expiry();
+  assert!(is_timestamp(&by_default), "{by_default}");
+
+  // The flag wins over the default, in both directions.
+  cli.ok(&["--expires", "never", "https://example.com/kept"]);
+  assert_eq!(newest_expiry(), "-");
+  cli.ok(&["--expires", "1h", "https://example.com/hour"]);
+  let hour = newest_expiry();
+  assert!(
+    is_timestamp(&hour) && hour < by_default,
+    "{hour} vs {by_default}"
+  );
+
+  // An expired link is still listed, marked, and can be removed.
+  let short = cli.ok(&["--expires", "1s", "https://example.com/blink"]);
+  std::thread::sleep(Duration::from_millis(2100));
+  assert!(
+    newest_expiry().ends_with("(expired)"),
+    "{}",
+    newest_expiry()
+  );
+  cli.ok(&["rm", short.trim()]);
+
+  // Clearing the default.
+  cli.ok(&["setup", "--expires", "never"]);
+  assert!(!config().contains("expires"), "{}", config());
+  cli.ok(&["https://example.com/forever-again"]);
+  assert_eq!(newest_expiry(), "-");
 }
