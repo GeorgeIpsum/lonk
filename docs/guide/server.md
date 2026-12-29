@@ -22,6 +22,8 @@ single SQLite file.
 | `LONK_CONFIG_DIR`  | Directory used to resolve the default `LONK_DB` path.           | `$XDG_CONFIG_HOME/lonk` if set, else `~/.config/lonk` |
 | `LONK_DB`          | Path to the SQLite database file.                                | `<LONK_CONFIG_DIR>/lonk.db` (the directory is created automatically when this default is used; if you set `LONK_DB` explicitly, its parent directory must already exist) |
 | `LONK_WEB_DIR`     | Serve the web UI from this directory instead of the build embedded in the binary. Any non-empty value switches to directory mode; unset (or empty) serves the embedded UI. Short-link routes take precedence over your files for some paths — see [Route precedence](customizing.md#route-precedence). | unset (embedded UI) |
+| `LONK_METADATA_MAX_BYTES` | Largest [metadata](#metadata) one link may carry, in bytes of compact JSON. From `2` to `524288`; `lonkd` exits at startup on anything else. | `16384` |
+| `LONK_REF_PARAM`   | Name of the query parameter a link created with `"ref": true` adds to its destination (see [Telling the destination which link was used](#telling-the-destination-which-link-was-used)). | `lonk` |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
@@ -62,7 +64,9 @@ Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in
 `headers` is optional and defaults to `[]`; at most 16 pairs (see
 [Custom response headers](headers.md) for the validation rules).
 `expires_in` is optional; without it the link never expires (see
-[Expiry](#expiry) below).
+[Expiry](#expiry) below). Two more optional members, `metadata` and `ref`,
+are covered under [Metadata](#metadata) and
+[Telling the destination which link was used](#telling-the-destination-which-link-was-used).
 
 Without headers:
 
@@ -110,6 +114,92 @@ link; with [authentication](auth.md) on, the owner still sees it in
 `GET /api/links` (with `"expired": true`) and can delete it. The server
 sets no expiry of its own: a request without `expires_in` makes a permanent
 link.
+
+#### Metadata
+
+With [authentication](auth.md) on, a link can carry a JSON object of your
+own:
+
+```json
+{"url": "https://example.com/a", "metadata": {"campaign": "spring", "order": 1042}}
+```
+
+The create response echoes it, and afterwards exactly one route returns
+it: [`GET /api/links/<id>`](#get-apilinksid), to the link's owner, an
+admin, or a client with the read-only `lonk-reader` role. Nothing a
+visitor can reach shows it or is affected by it: not the redirect, the QR
+code, the status probe, or the list of links.
+
+- It must be an object, at most 16 levels deep and at most
+  `LONK_METADATA_MAX_BYTES` (default 16384) once the server has
+  re-serialised it compactly. The server stores that compact form: key
+  order and whitespace are not preserved, and numbers beyond 64-bit
+  integers or double precision should be sent as strings.
+- It is set when the link is created and cannot be changed. To change it,
+  delete the link and create another.
+- The server never interprets it.
+- It is stored as plain text in the database and its backups, and admins
+  can read all of it. Do not put secrets in it.
+- With authentication off there is nobody to restrict reading to, so a
+  request with `metadata` is refused: `400`,
+  `{"error":"metadata needs authentication to be on"}`.
+
+Custom response headers and the destination URL are sent to every
+visitor. If you copy something from the metadata into either, it is
+public.
+
+The size limit is per link. Nothing limits how many links a client
+creates, so raise `LONK_METADATA_MAX_BYTES` towards its 512 KiB ceiling
+only if you trust every client that can create links with your disk.
+
+#### Telling the destination which link was used
+
+A destination server cannot normally tell that a visitor arrived through
+a short link, let alone which one: browsers do not pass a redirect's
+headers on, and the `Referer` they send names the page the link was
+clicked on, never the short link. With `"ref": true` the redirect adds
+the link's slug to the destination's query string instead:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/links \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/a?x=1","ref":true}'
+```
+
+```json
+{"id":"Ab3xY7q","url":"https://example.com/a?x=1","short_url":"/Ab3xY7q","qr_url":"/Ab3xY7q/qr","headers":[],"ref":"lonk"}
+```
+
+```
+$ curl -i -s http://127.0.0.1:8000/Ab3xY7q
+HTTP/1.1 303 See Other
+location: https://example.com/a?x=1&lonk=Ab3xY7q
+```
+
+- `"ref": true` uses the server's parameter name (`LONK_REF_PARAM`,
+  default `lonk`). `"ref": "via"` uses a name of your own for this link:
+  1 to 32 letters, digits, `_` or `-`. The name in use is stored with the
+  link and returned as `ref`, so changing the server's default later does
+  not change existing links.
+- Off unless asked for. `"ref": false` is the same as leaving it out.
+- The existing query string is kept as it is and a fragment stays at the
+  end. If the URL already has a parameter with that name the request is
+  refused with `400`; pick another name.
+- `url` in every response is the URL you submitted, without the
+  parameter.
+- Works with authentication on or off, with or without metadata.
+
+A destination that wants the link's metadata reads the parameter and
+calls [`GET /api/links/<id>`](#get-apilinksid) with a `lonk-reader`
+credential. Two things to keep in mind when doing so:
+
+- **The parameter is a claim, not proof.** Anyone can open your page with
+  any value in it, or none. Before relying on the metadata, check that
+  the `url` in the lookup response is the URL you are serving, and treat
+  the metadata as input from whoever created the link.
+- The parameter stays in the visitor's address bar: it ends up in browser
+  history, in your access logs and analytics, and in the URL if the
+  visitor shares it.
 
 The response is `201 Created`. Rejected input comes back `400`, e.g. too
 many header pairs:
@@ -181,6 +271,27 @@ curl -s http://127.0.0.1:8000/QnbppZy/qr | head -c 120
 ```
 
 Unknown ids return `404`: `{"error":"no such link"}`.
+
+### `GET /api/links/<id>`
+
+One link with its [metadata](#metadata). Needs
+[authentication](auth.md#calling-the-api) on, and a token:
+
+```json
+{"id":"Ab3xY7q","url":"https://example.com/a?x=1","created_at":"2026-09-28 10:00:00","headers":[],"owner_sub":"...","owner_client":"build-server","ref":"lonk","metadata":{"campaign":"spring","order":1042}}
+```
+
+`metadata`, `ref`, `expires_at` and `expired` are absent when they do not
+apply. The response carries `Cache-Control: no-store`.
+
+| Caller | Sees |
+| --- | --- |
+| The link's owner, or an admin | the link, expired or not |
+| A client with the `lonk-reader` role | any link that has not expired |
+| Anyone else with a valid token | `404`, the same as for a slug that does not exist |
+
+So the route cannot be used to find out whether a slug exists. With
+authentication off it always answers `404`.
 
 ### `GET /<id>/status`
 

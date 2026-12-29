@@ -9,5 +9,9 @@ fn rocket() -> _ {
     eprintln!("lonkd: {e}");
     std::process::exit(2);
   });
-  lonkd::rocket_app(&db_path, auth)
+  let settings = lonkd::Settings::from_env().unwrap_or_else(|e| {
+    eprintln!("lonkd: {e}");
+    std::process::exit(2);
+  });
+  lonkd::rocket_app_with(&db_path, auth, settings)
 }

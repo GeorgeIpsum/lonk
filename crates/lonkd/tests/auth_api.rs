@@ -46,7 +46,15 @@ fn admin() -> Caller {
   caller("sub-admin", "ops", &["lonk-admin"])
 }
 
+fn reader() -> Caller {
+  caller("sub-reader", "consumer", &["lonk-reader"])
+}
+
 fn world() -> World {
+  world_with(lonkd::Settings::default())
+}
+
+fn world_with(settings: lonkd::Settings) -> World {
   let issuer = TestKey::generate("iss-1");
   let dir = tempfile::tempdir().unwrap();
   let db_path = dir.path().join("lonk.db").to_str().unwrap().to_string();
@@ -62,7 +70,8 @@ fn world() -> World {
     mtls_cert_header: Some("X-Client-Cert".into()),
   };
   World {
-    client: Client::tracked(lonkd::rocket_app(&db_path, Some(cfg))).expect("valid rocket"),
+    client: Client::tracked(lonkd::rocket_app_with(&db_path, Some(cfg), settings))
+      .expect("valid rocket"),
     issuer,
     _dir: dir,
     db_path,
@@ -645,4 +654,312 @@ fn certificate_bound_token_is_refused_without_the_right_certificate() {
     Status::Unauthorized
   );
   assert!(w.list(&a, "/api/links").is_empty());
+}
+
+const WITH_METADATA: &str =
+  r#"{"url": "https://example.com/m", "metadata": {"order": 7, "tags": ["a", "b"]}}"#;
+
+fn create_body(w: &World, who: &Caller, body: &str) -> Value {
+  let res = w.send(who, Method::Post, "/api/links", Some(body));
+  assert_eq!(res.status(), Status::Created, "{body}");
+  res.into_json().unwrap()
+}
+
+#[test]
+fn metadata_comes_back_on_lookup_for_owner_admin_and_reader_only() {
+  let w = world();
+  let (a, b) = (alice(), bob());
+  let made = create_body(&w, &a, WITH_METADATA);
+  let expected = serde_json::json!({"order": 7, "tags": ["a", "b"]});
+  assert_eq!(made["metadata"], expected);
+  let id = made["id"].as_str().unwrap();
+  let uri = format!("/api/links/{id}");
+
+  for who in [&a, &admin(), &reader()] {
+    let res = w.send(who, Method::Get, &uri, None);
+    assert_eq!(res.status(), Status::Ok, "{}", who.sub);
+    assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+    let body: Value = res.into_json().unwrap();
+    assert_eq!(body["metadata"], expected);
+    assert_eq!(body["id"], id);
+    assert_eq!(body["url"], "https://example.com/m");
+    assert_eq!(body["owner_sub"], "sub-alice");
+  }
+
+  // Another user gets exactly what a slug that does not exist gets.
+  let other = w.send(&b, Method::Get, &uri, None);
+  assert_eq!(other.status(), Status::NotFound);
+  let other = other.into_string().unwrap();
+  for who in [&b, &reader(), &admin()] {
+    let missing = w.send(who, Method::Get, "/api/links/nosuch1", None);
+    assert_eq!(missing.status(), Status::NotFound);
+    assert_eq!(missing.into_string().unwrap(), other);
+  }
+
+  // No credentials: challenged, and told nothing.
+  let anon = w.client.get(uri.clone()).dispatch();
+  assert_eq!(anon.status(), Status::Unauthorized);
+  assert!(!anon.into_string().unwrap().contains("order"));
+
+  // A link without metadata has no such member.
+  let plain = w.create(&a, "https://example.com/plain");
+  let res = w.send(&a, Method::Get, &format!("/api/links/{plain}"), None);
+  let body: Value = res.into_json().unwrap();
+  assert!(body.get("metadata").is_none());
+}
+
+#[test]
+fn the_list_never_includes_metadata() {
+  let w = world();
+  let a = alice();
+  create_body(&w, &a, WITH_METADATA);
+  for (who, uri) in [(&a, "/api/links"), (&admin(), "/api/links?all=true")] {
+    let res = w.send(who, Method::Get, uri, None);
+    let text = res.into_string().unwrap();
+    assert!(
+      !text.contains("metadata") && !text.contains("order"),
+      "{text}"
+    );
+  }
+}
+
+#[test]
+fn a_reader_can_look_up_and_do_nothing_else() {
+  let w = world();
+  let (a, r) = (alice(), reader());
+  let id = w.create(&a, DEAD_URL);
+  let refused = [
+    (Method::Post, "/api/links".to_string(), Some(WITH_METADATA)),
+    (Method::Get, "/api/links".to_string(), None),
+    (Method::Get, "/api/links?all=true".to_string(), None),
+    (Method::Get, format!("/{id}/status"), None),
+    (Method::Delete, format!("/api/links/{id}"), None),
+  ];
+  for (method, uri, body) in refused {
+    let res = w.send(&r, method, &uri, body);
+    assert_eq!(res.status(), Status::Forbidden, "{method} {uri}");
+    assert!(res.headers().get_one("WWW-Authenticate").is_some());
+  }
+  // Nothing was created or deleted.
+  assert_eq!(ids(&w.list(&admin(), "/api/links?all=true")), [id.as_str()]);
+  assert_eq!(
+    w.send(&r, Method::Get, &format!("/api/links/{id}"), None)
+      .status(),
+    Status::Ok
+  );
+
+  // Holding both roles gives both abilities.
+  let both = caller("sub-both", "pipeline", &["lonk-user", "lonk-reader"]);
+  let mine = w.create(&both, "https://example.com/both");
+  for link in [&id, &mine] {
+    assert_eq!(
+      w.send(&both, Method::Get, &format!("/api/links/{link}"), None)
+        .status(),
+      Status::Ok
+    );
+  }
+  // ...but still not managing someone else's link.
+  assert_eq!(
+    w.send(&both, Method::Delete, &format!("/api/links/{id}"), None)
+      .status(),
+    Status::NotFound
+  );
+}
+
+#[test]
+fn an_expired_link_is_gone_for_a_reader_but_not_its_owner() {
+  let w = world();
+  let a = alice();
+  {
+    let db = Db::open(&w.db_path).unwrap();
+    let owner = lonkd::db::Owner {
+      sub: a.sub,
+      client: a.client,
+    };
+    let extras = lonkd::db::Extras {
+      expires_at: Some(lonkd::db::now() - 60),
+      metadata: Some(r#"{"order":7}"#),
+      ref_param: None,
+    };
+    assert!(db
+      .insert_with("gone001", DEAD_URL, "[]", Some(owner), extras)
+      .unwrap());
+  }
+  for who in [&a, &admin()] {
+    let res = w.send(who, Method::Get, "/api/links/gone001", None);
+    assert_eq!(res.status(), Status::Ok);
+    let body: Value = res.into_json().unwrap();
+    assert_eq!(body["expired"], true);
+    assert_eq!(body["metadata"]["order"], 7);
+  }
+  for who in [&reader(), &bob()] {
+    assert_eq!(
+      w.send(who, Method::Get, "/api/links/gone001", None)
+        .status(),
+      Status::NotFound
+    );
+  }
+}
+
+#[test]
+fn legacy_unowned_links_are_looked_up_by_admins_and_readers_only() {
+  let w = world();
+  w.legacy_link("old0001");
+  for (who, status) in [
+    (admin(), Status::Ok),
+    (reader(), Status::Ok),
+    (alice(), Status::NotFound),
+  ] {
+    assert_eq!(
+      w.send(&who, Method::Get, "/api/links/old0001", None)
+        .status(),
+      status,
+      "{}",
+      who.sub
+    );
+  }
+}
+
+/// Everything a member of the public receives when following a link.
+fn followed(w: &World, id: &str) -> (Status, Vec<(String, String)>, Option<String>) {
+  let res = w.client.get(format!("/{id}")).dispatch();
+  let headers = res
+    .headers()
+    .iter()
+    .map(|h| (h.name().to_string(), h.value().to_string()))
+    .collect();
+  (res.status(), headers, res.into_string())
+}
+
+#[test]
+fn following_a_link_is_identical_with_and_without_metadata() {
+  let w = world();
+  let a = alice();
+  let headers = r#""headers": [["X-Demo", "1"]]"#;
+  let plain = create_body(
+    &w,
+    &a,
+    &format!(r#"{{"url": "https://example.com/same", {headers}}}"#),
+  );
+  let big = "x".repeat(8000);
+  let loaded = create_body(
+    &w,
+    &a,
+    &format!(
+      r#"{{"url": "https://example.com/same", {headers}, "metadata": {{"secret": "{big}"}}}}"#
+    ),
+  );
+  let (plain, loaded) = (
+    plain["id"].as_str().unwrap(),
+    loaded["id"].as_str().unwrap(),
+  );
+  let seen = followed(&w, plain);
+  assert_eq!(seen.0, Status::SeeOther);
+  assert!(seen.1.iter().any(|(name, _)| name == "Location"));
+  assert_eq!(seen, followed(&w, loaded));
+
+  // The QR code and the status probe say nothing about it either.
+  let qr = w.client.get(format!("/{loaded}/qr")).dispatch();
+  assert!(!qr.into_string().unwrap().contains("secret"));
+  let status = w.send(&a, Method::Get, &format!("/{loaded}/status"), None);
+  let status = status.into_string().unwrap();
+  assert!(!status.contains("secret") && !status.contains("metadata"));
+}
+
+#[test]
+fn metadata_must_be_an_object_within_the_size_and_depth_limits() {
+  let w = world_with(lonkd::Settings {
+    metadata_max_bytes: 64,
+    ..lonkd::Settings::default()
+  });
+  let a = alice();
+  let post = |metadata: &str| {
+    let body = format!(r#"{{"url": "https://example.com/x", "metadata": {metadata}}}"#);
+    w.send(&a, Method::Post, "/api/links", Some(&body))
+  };
+  // {"k":"…"} is 8 bytes around the value.
+  assert_eq!(
+    post(&format!(r#"{{"k": "{}"}}"#, "v".repeat(56))).status(),
+    Status::Created
+  );
+  let res = post(&format!(r#"{{"k": "{}"}}"#, "v".repeat(57)));
+  assert_eq!(res.status(), Status::BadRequest);
+  let body: Value = res.into_json().unwrap();
+  assert!(body["error"].as_str().unwrap().contains("max 64"));
+
+  for bad in ["[1, 2]", r#""label""#, "3", "true"] {
+    assert_eq!(post(bad).status(), Status::BadRequest, "{bad}");
+  }
+  let deep = format!("{}1{}", r#"{"k":"#.repeat(17), "}".repeat(17));
+  let res = post(&deep);
+  assert_eq!(res.status(), Status::BadRequest);
+  assert!(res.into_string().unwrap().contains("nested"));
+
+  // null is the same as leaving it out.
+  let res = post("null");
+  assert_eq!(res.status(), Status::Created);
+  let body: Value = res.into_json().unwrap();
+  assert!(body.get("metadata").is_none());
+  // Only the two accepted links exist.
+  assert_eq!(w.list(&a, "/api/links").len(), 2);
+}
+
+#[test]
+fn the_ref_parameter_is_listed_and_looked_up_but_reveals_no_metadata() {
+  let w = world();
+  let a = alice();
+  let made = create_body(
+    &w,
+    &a,
+    r#"{"url": "https://example.com/r?x=1", "ref": true, "metadata": {"order": 7}}"#,
+  );
+  let id = made["id"].as_str().unwrap();
+  assert_eq!(made["ref"], "lonk");
+  assert_eq!(made["url"], "https://example.com/r?x=1");
+  let res = w.client.get(format!("/{id}")).dispatch();
+  assert_eq!(
+    res.headers().get_one("Location").unwrap(),
+    format!("https://example.com/r?x=1&lonk={id}")
+  );
+  assert_eq!(w.list(&a, "/api/links")[0]["ref"], "lonk");
+
+  // The consumer's check: the looked-up url is the one it is serving.
+  let res = w.send(&reader(), Method::Get, &format!("/api/links/{id}"), None);
+  let body: Value = res.into_json().unwrap();
+  assert_eq!(body["url"], "https://example.com/r?x=1");
+  assert_eq!(body["ref"], "lonk");
+  assert_eq!(body["metadata"]["order"], 7);
+}
+
+#[test]
+fn whoami_reports_the_callers_lonk_roles_and_nothing_else() {
+  let w = world();
+  let mixed = caller(
+    "sub-mixed",
+    "pipeline",
+    &["offline_access", "lonk-reader", "lonk-user"],
+  );
+  for (who, roles) in [
+    (alice(), serde_json::json!(["lonk-user"])),
+    (admin(), serde_json::json!(["lonk-admin"])),
+    (reader(), serde_json::json!(["lonk-reader"])),
+    (mixed, serde_json::json!(["lonk-user", "lonk-reader"])),
+  ] {
+    let res = w.send(&who, Method::Get, "/api/whoami", None);
+    assert_eq!(res.status(), Status::Ok, "{}", who.sub);
+    assert_eq!(res.headers().get_one("Cache-Control"), Some("no-store"));
+    let body: Value = res.into_json().unwrap();
+    assert_eq!(body["roles"], roles);
+    assert_eq!(body["sub"], who.sub);
+    assert_eq!(body["client"], who.client);
+  }
+  assert_eq!(
+    w.client.get("/api/whoami").dispatch().status(),
+    Status::Unauthorized
+  );
+  let nobody = caller("sub-nobody", "other-app", &["offline_access"]);
+  assert_eq!(
+    w.send(&nobody, Method::Get, "/api/whoami", None).status(),
+    Status::Forbidden
+  );
 }

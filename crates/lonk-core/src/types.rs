@@ -1,4 +1,6 @@
+use crate::metadata::RefSetting;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 pub struct CreateLinkReq {
@@ -8,6 +10,12 @@ pub struct CreateLinkReq {
   /// Seconds from now until the link stops working. Absent: it never does.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_in: Option<u64>,
+  /// An opaque JSON object, returned only by `GET /api/links/<id>`.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub metadata: Option<Value>,
+  /// Append the link's slug to the destination as a query parameter.
+  #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+  pub ref_param: Option<RefSetting>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -23,6 +31,13 @@ pub struct LinkResp {
   /// from a server too old to know about expiry.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub expires_at: Option<String>,
+  /// The metadata as stored. Absent if none was sent, and from a server
+  /// too old to know about metadata.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub metadata: Option<Value>,
+  /// Name of the query parameter that carries the slug to the destination.
+  #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+  pub ref_param: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -64,6 +79,27 @@ pub struct LinkSummary {
   /// The link has passed `expires_at` and no longer redirects.
   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
   pub expired: bool,
+  /// Name of the query parameter that carries the slug to the destination.
+  #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+  pub ref_param: Option<String>,
+}
+
+/// `GET /api/whoami`: the caller as the server sees them.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct Whoami {
+  pub sub: String,
+  pub client: String,
+  /// The lonk roles the caller holds; other roles in the token are left out.
+  pub roles: Vec<String>,
+}
+
+/// `GET /api/links/<id>`: a list row plus the link's metadata.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct LinkDetail {
+  #[serde(flatten)]
+  pub link: LinkSummary,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub metadata: Option<Value>,
 }
 
 #[cfg(test)]
@@ -81,11 +117,42 @@ mod tests {
       owner_client: None,
       expires_at: None,
       expired: false,
+      ref_param: None,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));
     assert!(!json.contains("expire"));
+    assert!(!json.contains("ref"));
     assert_eq!(serde_json::from_str::<LinkSummary>(&json).unwrap(), row);
+  }
+
+  #[test]
+  fn link_detail_is_a_flat_object() {
+    let detail: LinkDetail = serde_json::from_str(
+      r#"{"id":"Ab3dEf9","url":"https://e.com/","created_at":"2026-01-02 03:04:05",
+          "ref":"lonk","metadata":{"order":7}}"#,
+    )
+    .unwrap();
+    assert_eq!(detail.link.ref_param.as_deref(), Some("lonk"));
+    assert_eq!(detail.metadata, Some(serde_json::json!({"order": 7})));
+    let json = serde_json::to_value(&detail).unwrap();
+    assert_eq!(json["id"], "Ab3dEf9");
+    assert_eq!(json["metadata"]["order"], 7);
+    assert!(json.get("link").is_none());
+  }
+
+  #[test]
+  fn create_req_carries_metadata_and_ref_only_when_set() {
+    let req: CreateLinkReq =
+      serde_json::from_str(r#"{"url":"https://e.com/x","metadata":{"a":1},"ref":true}"#).unwrap();
+    assert_eq!(req.metadata, Some(serde_json::json!({"a": 1})));
+    assert_eq!(req.ref_param, Some(RefSetting::On(true)));
+    let plain: CreateLinkReq = serde_json::from_str(r#"{"url":"https://e.com/x"}"#).unwrap();
+    let json = serde_json::to_string(&plain).unwrap();
+    assert!(
+      !json.contains("metadata") && !json.contains("ref"),
+      "{json}"
+    );
   }
 
   #[test]
@@ -107,6 +174,8 @@ mod tests {
       qr_url: "/Ab3dEf9/qr".into(),
       headers: vec![("X-A".into(), "1".into())],
       expires_at: Some("2027-01-02 03:04:05".into()),
+      metadata: Some(serde_json::json!({"k": [1, 2]})),
+      ref_param: Some("lonk".into()),
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert_eq!(serde_json::from_str::<LinkResp>(&json).unwrap(), resp);
@@ -129,6 +198,8 @@ mod tests {
       url: "https://e.com/x".into(),
       headers: vec![],
       expires_in: None,
+      metadata: None,
+      ref_param: None,
     };
     assert!(!serde_json::to_string(&never)
       .unwrap()
