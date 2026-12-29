@@ -50,30 +50,49 @@ entirely.
 
 ## API reference
 
-| Endpoint            | Description                                               |
-| ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | Create a short link, optionally with custom response headers and an expiry. |
-| `POST /api/links/bulk` | Create several links in one request.                    |
-| `POST /api/valid`   | Validate a URL locally, no link is created.                |
-| `GET /<id>`          | `303` redirect to the original URL, carrying the link's custom response headers. |
-| `GET /<id>/qr`       | SVG QR code that encodes the short link's URL.              |
-| `GET /<id>/status`   | Live dead-link check against the stored destination.        |
-| `GET /api/links`     | The caller's links. Only when [authentication](auth.md) is on. |
-| `DELETE /api/links/<id>` | Delete a link. Only when authentication is on.          |
-| `POST /api/links/<id>/disable`, `/enable` | Switch a link off without deleting it, and back on. Only when authentication is on. |
-| `GET /api/audit` | Who changed what, for admins. Only when authentication is on. |
-| `GET /.well-known/oauth-protected-resource` | Which issuer to get tokens from. Only when authentication is on. |
+| Endpoint            | With auth on | Description                               |
+| ------------------- | ------------ | ----------------------------------------- |
+| `POST /api/links`   | token (user or admin) | Create a short link, optionally with custom response headers, an expiry, metadata and pointer settings. |
+| `POST /api/links/bulk` | token (user or admin) | Create several links in one request. |
+| `POST /api/valid`   | public       | Validate a URL locally, no link is created. |
+| `GET /api/features` | public       | Whether auth is on, and whether anyone may choose slugs. |
+| `GET /<id>`          | public       | `303` redirect to the original URL, carrying the link's custom response headers. |
+| `GET /<id>/qr`       | public       | SVG QR code that encodes the short link's URL. |
+| `GET /<id>/status`   | token (owner or admin) | Live dead-link check against the stored destination. |
+| `GET /api/links`     | token (user or admin) | The caller's links.              |
+| `GET /api/links/<id>` | token (owner, admin or reader) | One link with its metadata. |
+| `DELETE /api/links/<id>` | token (owner or admin) | Delete a link.               |
+| `POST /api/links/<id>/disable`, `/enable` | token (owner or admin) | Switch a link off without deleting it, and back on. |
+| `GET /api/audit`     | token (admin) | Who changed what. |
+| `POST /api/links/<id>/pointers` | token (admin) | A new link that takes over from a pointable one. |
+| `GET /api/whoami`    | token (any lonk role) | The caller as the server sees them. |
+| `GET /.well-known/oauth-protected-resource` | public | Which issuer to get tokens from. |
 
-The examples below are against a server with authentication off. With it
-on, `POST /api/links` and `GET /<id>/status` also need a token and a proof,
-and a request without them gets `401`; see
-[Authentication](auth.md#calling-the-api).
+**Who can create links depends on whether [authentication](auth.md) is
+on.**
+
+- **Off (the default):** every route is open. Anyone who can reach
+  `lonkd` can create links. The last eight routes in the table do not exist
+  and answer `404`.
+- **On (`LONK_OIDC_ISSUER` set):** every route marked "token" needs an
+  access token and a proof that the caller holds its key.
+  `POST /api/links` without them answers `401`, and `403` if the token carries
+  no lonk role or only the read-only one. Following a link, its QR code
+  and `POST /api/valid` stay public.
+
+The examples below are against a server with authentication off, so they
+show no `Authorization` header. With it on, add the token and proof as
+described under [Calling the API](auth.md#calling-the-api).
 
 All error responses share one shape: `{"error": "<message>"}`, with an
 HTTP status appropriate to the failure (`400` for validation errors, `404`
 for unknown links, `500` for server-side failures).
 
 ### `POST /api/links`
+
+With [authentication](auth.md) on this route needs a token: `401` without
+one, `403` without the `lonk-user` or `lonk-admin` role. With it off,
+anyone can call it.
 
 Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in": <seconds>}` —
 `headers` is optional and defaults to `[]`; at most 16 pairs (see
