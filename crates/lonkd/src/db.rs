@@ -1,5 +1,5 @@
 use lonk_core::types::{AuditEntry, LinkDetail, LinkSummary, PointerCounts, VisitCounts};
-use rand::Rng;
+use rand::RngExt;
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1316,9 +1316,9 @@ fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
 const SLUG_CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
 pub fn gen_slug(len: usize) -> String {
-  let mut rng = rand::thread_rng();
+  let mut rng = rand::rng();
   (0..len)
-    .map(|_| SLUG_CHARS[rng.gen_range(0..SLUG_CHARS.len())] as char)
+    .map(|_| SLUG_CHARS[rng.random_range(0..SLUG_CHARS.len())] as char)
     .collect()
 }
 
