@@ -315,7 +315,8 @@ realm with other applications does not hand their users link creation.
 | `lonk-reader` only | **Look up a link** and nothing else: no form and no list. A lookup shows the destination, dates, creator and `ref` parameter of any link that has not expired, and **not** its metadata. |
 
 The page asks the server who is signed in (`GET /api/whoami`, which
-returns the caller's `sub`, `client` and lonk `roles`) and arranges itself
+returns the caller's `sub`, `client` and lonk `roles`, plus `custom_slugs`
+and `quota` where they apply) and arranges itself
 accordingly. That is presentation only: every request is still checked by
 the server, so editing the page gains nothing.
 

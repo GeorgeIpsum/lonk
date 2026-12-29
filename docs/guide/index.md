@@ -29,6 +29,8 @@ Beyond plain short links, all optional:
   be switched off without deleting it, and back on.
 - **[Audit log](server.md#get-apiaudit):** admins can see who created,
   deleted, disabled and enabled which links.
+- **[Quotas and rate limits](server.md#quotas-and-rate-limits):** optional
+  caps on how many links one owner may have and how fast they create them.
 - **[Visit counts](server.md#visit-counts):** how often each link has been
   followed and when last, for its owner and admins. Nothing about visitors
   is stored.

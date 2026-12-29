@@ -28,6 +28,8 @@ single SQLite file.
 | `LONK_MAX_LIVE_POINTERS_DEFAULT` | The most pointers a pointable link may have live at once, when its creator does not say (see [Pointer limits](#pointer-limits)). From `1` to `65535`. | unset (no limit) |
 | `LONK_MAX_TOTAL_POINTERS_DEFAULT` | Likewise for the most pointers ever made for it, live or not. | unset (no limit) |
 | `LONK_CUSTOM_SLUGS` | Who may [choose a link's slug](#choosing-the-slug): `off`, `admin` (only `lonk-admin`) or `user` (anyone who may create links). With auth off there are no admins, so `admin` means nobody. | `admin` |
+| `LONK_MAX_LINKS_PER_OWNER` | The most unexpired links one owner may have (see [Quotas and rate limits](#quotas-and-rate-limits)). | unset (no limit) |
+| `LONK_CREATE_RATE` | How fast one owner may create links: `N/sec`, `N/min`, `N/hour` or `N/day`, e.g. `30/min`. | unset (no limit) |
 | `LONK_AUDIT_RETENTION_DAYS` | Days to keep [audit log](#get-apiaudit) entries; older ones are dropped at startup and then hourly. From `1` to `36500`. | unset (keep all) |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
@@ -127,6 +129,30 @@ particular one:
 - **Afterwards.** The slug cannot be changed, and deleting the link frees
   it for anyone allowed to choose slugs. A link that has expired still
   holds its slug until it is deleted.
+
+#### Quotas and rate limits
+
+Two optional limits on how much one owner can create. Both are off unless
+set, apply only with [authentication](auth.md) on, and never apply to
+admins.
+
+| Variable | Limits | Over the limit |
+| --- | --- | --- |
+| `LONK_MAX_LINKS_PER_OWNER` | unexpired links one owner has at once | `409`, `{"error":"you have reached this server's limit of 100 links; …"}` |
+| `LONK_CREATE_RATE` | how fast one owner creates links | `429` with a `Retry-After` header, in seconds |
+
+- **The quota** counts links that have not expired, disabled ones
+  included. Deleting a link, or letting one expire, makes room. Counting
+  and creating happen in one transaction, so parallel requests cannot
+  overshoot. [`GET /api/whoami`](auth.md#what-each-role-sees-in-the-web-ui)
+  reports `"quota": {"used": 12, "max": 100}` to callers it applies to.
+- **The rate** allows a burst of `N` and then refills evenly: `30/min` is
+  30 at once, then one every two seconds. A request refused as invalid
+  uses none of it. It is kept in memory, so a restart resets it.
+- **Owners, not addresses.** Both count per owner (the token's `sub`), so
+  a person's CLI and browser share them. With auth off there are no
+  owners and neither applies; limit requests at your reverse proxy
+  instead. Following links is never rate limited by `lonkd`.
 
 #### Expiry
 

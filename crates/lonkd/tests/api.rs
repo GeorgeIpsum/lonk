@@ -516,3 +516,24 @@ fn with_auth_off_there_is_no_audit_log() {
     Status::NotFound
   );
 }
+
+#[test]
+fn with_auth_off_quotas_and_rates_do_not_apply() {
+  let settings = lonkd::Settings {
+    max_links_per_owner: Some(1),
+    create_rate: Some(lonkd::rate::Rate {
+      count: 1,
+      per_secs: 3600,
+    }),
+    ..lonkd::Settings::default()
+  };
+  let client = Client::tracked(lonkd::rocket_app_with(":memory:", None, settings)).unwrap();
+  for _ in 0..3 {
+    let res = client
+      .post("/api/links")
+      .header(ContentType::JSON)
+      .body(r#"{"url": "https://example.com/a"}"#)
+      .dispatch();
+    assert_eq!(res.status(), Status::Created);
+  }
+}

@@ -124,6 +124,13 @@ old short URL stays dead.
 digits, `-` or `_`. `LONK_CUSTOM_SLUGS` sets who may: `off`, `admin` (the
 default) or `user`.
 
+### Quotas and rate limits
+
+With auth on, `LONK_MAX_LINKS_PER_OWNER` caps how many unexpired links one
+owner may have (`409` at the cap) and `LONK_CREATE_RATE` (e.g. `30/min`)
+how fast they may create them (`429` with `Retry-After`). Both are off by
+default and never apply to admins.
+
 ### Visit counts
 
 Each time a short link is followed the server adds one to its count and
