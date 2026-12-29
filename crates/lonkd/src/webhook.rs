@@ -93,26 +93,22 @@ pub fn backoff(attempts: u32) -> i64 {
 }
 
 fn send(hook: &Webhook, delivery: &Delivery) -> Result<(), String> {
-  let agent = ureq::AgentBuilder::new()
-    .redirects(0)
-    .timeout(std::time::Duration::from_secs(5))
-    .build();
+  let agent = lonkd_auth::http::agent(std::time::Duration::from_secs(5), 0, false);
   let result = agent
     .post(&hook.url)
-    .set("Content-Type", "application/json")
-    .set("User-Agent", "lonkd-webhook")
-    .set("Lonk-Event", &delivery.event)
-    .set("Lonk-Delivery", &delivery.id.to_string())
-    .set(
+    .header("Content-Type", "application/json")
+    .header("User-Agent", "lonkd-webhook")
+    .header("Lonk-Event", &delivery.event)
+    .header("Lonk-Delivery", delivery.id.to_string())
+    .header(
       "Lonk-Signature",
-      &signature(&hook.secret, now(), &delivery.body),
+      signature(&hook.secret, now(), &delivery.body),
     )
-    .send_string(&delivery.body);
+    .send(delivery.body.as_str());
   match result {
-    Ok(resp) if resp.status() / 100 == 2 => Ok(()),
-    Ok(resp) => Err(format!("status {}", resp.status())),
-    Err(ureq::Error::Status(code, _)) => Err(format!("status {code}")),
-    Err(ureq::Error::Transport(t)) => Err(t.to_string()),
+    Ok(resp) if resp.status().is_success() => Ok(()),
+    Ok(resp) => Err(format!("status {}", resp.status().as_u16())),
+    Err(e) => Err(e.to_string()),
   }
 }
 

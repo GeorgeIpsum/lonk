@@ -5,6 +5,7 @@
 
 pub mod cert;
 pub mod dpop;
+pub mod http;
 pub mod keys;
 #[cfg(any(test, feature = "test-util"))]
 pub mod testing;
