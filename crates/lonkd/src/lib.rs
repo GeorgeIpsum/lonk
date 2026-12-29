@@ -13,6 +13,8 @@ pub struct Settings {
   pub metadata_max_bytes: usize,
   /// Query parameter name used for a link created with `"ref": true`.
   pub ref_param: String,
+  /// Whether a link created without saying so allows pointers.
+  pub pointable_default: bool,
 }
 
 impl Default for Settings {
@@ -20,6 +22,7 @@ impl Default for Settings {
     Settings {
       metadata_max_bytes: lonk_core::metadata::DEFAULT_MAX_METADATA_BYTES,
       ref_param: lonk_core::metadata::DEFAULT_REF_PARAM.to_string(),
+      pointable_default: false,
     }
   }
 }
@@ -45,6 +48,17 @@ impl Settings {
     if let Some(name) = get("LONK_REF_PARAM") {
       lonk_core::metadata::validate_ref_param(&name).map_err(|e| format!("LONK_REF_PARAM: {e}"))?;
       settings.ref_param = name;
+    }
+    if let Some(raw) = get("LONK_POINTABLE_DEFAULT") {
+      settings.pointable_default = match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" => true,
+        "false" | "no" | "0" => false,
+        _ => {
+          return Err(format!(
+            "LONK_POINTABLE_DEFAULT must be true or false (got {raw:?})"
+          ))
+        }
+      };
     }
     Ok(settings)
   }
@@ -85,6 +99,7 @@ pub fn rocket_app_with(
         routes::list_links,
         routes::delete_link,
         routes::get_link,
+        routes::create_pointer,
         routes::whoami,
         routes::auth_metadata,
         routes::follow_link,
@@ -143,5 +158,17 @@ mod tests {
     }
     assert!(from(&[("LONK_REF_PARAM", "a b")]).is_err());
     assert!(from(&[("LONK_REF_PARAM", "")]).is_err());
+    assert!(from(&[("LONK_POINTABLE_DEFAULT", "maybe")]).is_err());
+    assert!(!Settings::default().pointable_default);
+    assert!(
+      from(&[("LONK_POINTABLE_DEFAULT", "true")])
+        .unwrap()
+        .pointable_default
+    );
+    assert!(
+      !from(&[("LONK_POINTABLE_DEFAULT", "No")])
+        .unwrap()
+        .pointable_default
+    );
   }
 }

@@ -16,6 +16,18 @@ pub struct CreateLinkReq {
   /// Append the link's slug to the destination as a query parameter.
   #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
   pub ref_param: Option<RefSetting>,
+  /// Whether an admin may later create a pointer to this link. Absent: the
+  /// server's default. Fixed at creation.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub pointable: Option<bool>,
+}
+
+/// Body of `POST /api/links/<id>/pointers`.
+#[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
+pub struct CreatePointerReq {
+  /// Seconds from now until the pointer stops working. Absent: it never does.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub expires_in: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -38,6 +50,13 @@ pub struct LinkResp {
   /// Name of the query parameter that carries the slug to the destination.
   #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
   pub ref_param: Option<String>,
+  /// An admin may create pointers to this link.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub pointable: bool,
+  /// This link is a pointer: a copy of the link with this slug, made by an
+  /// admin. The original may since have expired or been deleted.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub points_to: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
@@ -82,6 +101,13 @@ pub struct LinkSummary {
   /// Name of the query parameter that carries the slug to the destination.
   #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
   pub ref_param: Option<String>,
+  /// An admin may create pointers to this link.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub pointable: bool,
+  /// This link is a pointer: a copy of the link with this slug, made by an
+  /// admin. The original may since have expired or been deleted.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub points_to: Option<String>,
 }
 
 /// `GET /api/whoami`: the caller as the server sees them.
@@ -118,11 +144,14 @@ mod tests {
       expires_at: None,
       expired: false,
       ref_param: None,
+      pointable: false,
+      points_to: None,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));
     assert!(!json.contains("expire"));
     assert!(!json.contains("ref"));
+    assert!(!json.contains("point"));
     assert_eq!(serde_json::from_str::<LinkSummary>(&json).unwrap(), row);
   }
 
@@ -176,6 +205,8 @@ mod tests {
       expires_at: Some("2027-01-02 03:04:05".into()),
       metadata: Some(serde_json::json!({"k": [1, 2]})),
       ref_param: Some("lonk".into()),
+      pointable: true,
+      points_to: Some("Zz9yXw8".into()),
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert_eq!(serde_json::from_str::<LinkResp>(&json).unwrap(), resp);
@@ -200,6 +231,7 @@ mod tests {
       expires_in: None,
       metadata: None,
       ref_param: None,
+      pointable: None,
     };
     assert!(!serde_json::to_string(&never)
       .unwrap()

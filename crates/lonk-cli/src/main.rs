@@ -34,6 +34,7 @@ fn run(cli: Cli) -> i32 {
       expires,
       ref_param,
       no_ref,
+      pointable,
     }) => {
       let profile = cli.profile.as_deref().unwrap_or("default");
       run_setup(
@@ -41,8 +42,12 @@ fn run(cli: Cli) -> i32 {
         cacert.as_deref(),
         expires.as_deref(),
         (ref_param.as_deref(), *no_ref),
+        pointable.as_deref(),
         profile,
       )
+    }
+    Some(Cmd::Point { target, expires }) => {
+      run_point(target, expires.as_deref(), cli.profile.as_deref())
     }
     Some(Cmd::Show { target }) => run_show(target, cli.profile.as_deref()),
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
@@ -174,8 +179,23 @@ fn run_setup(
   cacert: Option<&str>,
   expires: Option<&str>,
   ref_flags: (Option<&str>, bool),
+  pointable: Option<&str>,
   profile: &str,
 ) -> i32 {
+  // `Some(None)` hands the choice back to the server.
+  let pointable = match pointable
+    .map(|raw| raw.trim().to_ascii_lowercase())
+    .as_deref()
+  {
+    None => None,
+    Some("yes") => Some(Some(true)),
+    Some("no") => Some(Some(false)),
+    Some("server") => Some(None),
+    Some(other) => {
+      eprintln!("--pointable takes yes, no or server (got {other:?})");
+      return EXIT_USAGE;
+    }
+  };
   let ref_default = match parse_ref(ref_flags.0, ref_flags.1) {
     Ok(choice) => choice,
     Err(e) => {
@@ -193,7 +213,9 @@ fn run_setup(
   };
   // Changing an option of an existing profile needs no URL.
   let existing = cfg.base_url(profile).map(str::to_string);
-  let keep = existing.filter(|_| cacert.is_some() || expires.is_some() || ref_default.is_some());
+  let keep = existing.filter(|_| {
+    cacert.is_some() || expires.is_some() || ref_default.is_some() || pointable.is_some()
+  });
   let raw = match base_url.or(keep).or_else(prompt_base_url) {
     Some(url) => url,
     None => {
@@ -240,11 +262,13 @@ fn run_setup(
     let mut fresh = config::Profile::new(base.clone());
     fresh.expires = cfg.profiles.get(profile).and_then(|p| p.expires.clone());
     fresh.ref_param = cfg.profiles.get(profile).and_then(|p| p.ref_param.clone());
+    fresh.pointable = cfg.profiles.get(profile).and_then(|p| p.pointable);
     cfg.profiles.insert(profile.to_string(), fresh);
     auth::forget_token(profile);
   }
   let mut default_expiry = None;
   let mut default_ref = None;
+  let mut default_pointable = None;
   if let Some(entry) = cfg.profiles.get_mut(profile) {
     match ref_default {
       Some(RefSetting::On(false)) => entry.ref_param = None,
@@ -252,6 +276,10 @@ fn run_setup(
       None => {}
     }
     default_ref = entry.ref_param.clone();
+    if let Some(choice) = pointable {
+      entry.pointable = choice;
+    }
+    default_pointable = entry.pointable;
     if let Some(cacert) = cacert {
       entry.ca_cert = Some(cacert);
     }
@@ -276,6 +304,11 @@ fn run_setup(
       eprintln!("new links add their slug to their destination unless --no-ref is given")
     }
     _ => {}
+  }
+  match default_pointable {
+    Some(true) => eprintln!("new links allow pointers unless --no-pointable is given"),
+    Some(false) => eprintln!("new links do not allow pointers unless --pointable is given"),
+    None => {}
   }
   EXIT_OK
 }
@@ -385,6 +418,12 @@ fn run_shorten(cli: &Cli) -> i32 {
     expires_in,
     metadata,
     ref_param,
+    // The flag, else the profile, else (None) whatever the server defaults to.
+    pointable: match (cli.pointable, cli.no_pointable) {
+      (true, _) => Some(true),
+      (_, true) => Some(false),
+      _ => profile_entry(cli.profile.as_deref().unwrap_or("default")).and_then(|p| p.pointable),
+    },
   };
 
   // 6. shorten in input order, fail fast
@@ -642,11 +681,19 @@ fn profile_ref(profile: &str) -> Result<Option<RefSetting>, String> {
   }
 }
 
+/// The named profile as saved, if it exists and the config can be read.
+fn profile_entry(profile: &str) -> Option<config::Profile> {
+  let cfg = config::Config::load(&config::config_path()).ok()?;
+  cfg.profiles.get(profile).cloned()
+}
+
 /// The optional parts of the links one invocation creates.
 struct LinkExtras {
   expires_in: Option<u64>,
   metadata: Option<serde_json::Value>,
   ref_param: Option<RefSetting>,
+  /// `None` leaves it to the server's default.
+  pointable: Option<bool>,
 }
 
 /// POST one url; Ok(full short url), Err((exit code, message)).
@@ -663,6 +710,7 @@ fn shorten_one(
     expires_in,
     metadata: extras.metadata.clone(),
     ref_param: extras.ref_param.clone(),
+    pointable: extras.pointable,
   })
   .map_err(|e| (EXIT_USAGE, e.to_string()))?;
   let resp =
@@ -692,7 +740,69 @@ fn shorten_one(
       format!("the server does not support --ref; {short} was created without it"),
     ));
   }
+  if extras.pointable == Some(true) && !body.pointable {
+    return Err((
+      EXIT_NETWORK,
+      format!("the server does not support pointers; {short} was created and does not allow them"),
+    ));
+  }
   Ok(short)
+}
+
+fn run_point(target: &str, expires: Option<&str>, profile: Option<&str>) -> i32 {
+  let slug = match extract_slug(target) {
+    Ok(slug) => slug,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  // Like a new link: the flag, else the profile's default expiry.
+  let expires_in = match expires {
+    Some(raw) => parse_expires(raw),
+    None => profile_expiry(profile.unwrap_or("default")),
+  };
+  let expires_in = match expires_in {
+    Ok(expiry) => expiry,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  let body = serde_json::json!(lonk_core::types::CreatePointerReq { expires_in });
+  match call(
+    &target,
+    "POST",
+    &format!("/api/links/{slug}/pointers"),
+    Some(&body),
+  ) {
+    Ok(resp) => match resp.into_json::<lonk_core::types::LinkResp>() {
+      Ok(made) => {
+        println!("{}{}", target.base, made.short_url);
+        EXIT_OK
+      }
+      Err(e) => {
+        eprintln!("bad response: {e}");
+        EXIT_NETWORK
+      }
+    },
+    Err(CallError::Status(404, _)) => {
+      eprintln!("no such link: {slug}");
+      EXIT_USAGE
+    }
+    Err(CallError::Status(409, msg)) => {
+      eprintln!("{slug}: {msg}");
+      EXIT_USAGE
+    }
+    Err(e) => {
+      eprintln!("{}", e.message());
+      EXIT_NETWORK
+    }
+  }
 }
 
 fn run_show(target: &str, profile: Option<&str>) -> i32 {

@@ -55,6 +55,7 @@ services:
       LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-http://localhost:8000}
       LONK_METADATA_MAX_BYTES: ${LONK_METADATA_MAX_BYTES:-16384}
       LONK_REF_PARAM: ${LONK_REF_PARAM:-lonk}
+      LONK_POINTABLE_DEFAULT: ${LONK_POINTABLE_DEFAULT:-false}
     ports:
       - "${LONKD_BIND:-127.0.0.1:8000}:8000"
     volumes:
