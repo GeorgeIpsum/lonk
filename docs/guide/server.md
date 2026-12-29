@@ -24,6 +24,7 @@ single SQLite file.
 | `LONK_WEB_DIR`     | Serve the web UI from this directory instead of the build embedded in the binary. Any non-empty value switches to directory mode; unset (or empty) serves the embedded UI. Short-link routes take precedence over your files for some paths — see [Route precedence](customizing.md#route-precedence). | unset (embedded UI) |
 | `LONK_METADATA_MAX_BYTES` | Largest [metadata](#metadata) one link may carry, in bytes of compact JSON. From `2` to `524288`; `lonkd` exits at startup on anything else. | `16384` |
 | `LONK_REF_PARAM`   | Name of the query parameter a link created with `"ref": true` adds to its destination (see [Telling the destination which link was used](#telling-the-destination-which-link-was-used)). | `lonk` |
+| `LONK_POINTABLE_DEFAULT` | Whether a link created without a `pointable` member allows [pointers](#post-apilinksidpointers): `true` or `false`. | `false` |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
@@ -66,7 +67,8 @@ Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in
 `expires_in` is optional; without it the link never expires (see
 [Expiry](#expiry) below). Two more optional members, `metadata` and `ref`,
 are covered under [Metadata](#metadata) and
-[Telling the destination which link was used](#telling-the-destination-which-link-was-used).
+[Telling the destination which link was used](#telling-the-destination-which-link-was-used),
+and `pointable` under [Pointers](#post-apilinksidpointers).
 
 Without headers:
 
@@ -292,6 +294,51 @@ apply. The response carries `Cache-Control: no-store`.
 
 So the route cannot be used to find out whether a slug exists. With
 authentication off it always answers `404`.
+
+### `POST /api/links/<id>/pointers`
+
+A **pointer** is a new link that takes over from an existing one. It is
+how a link that has expired gets a working successor: the old short URL
+stays dead, and the pointer is a new short URL to the same place.
+
+```bash
+# as an admin, with a token and proof (see Authentication)
+POST /api/links/k3TqW0z/pointers
+{"expires_in": 604800}
+```
+
+```json
+{"id":"Pq8LmN2","url":"https://example.com/a","short_url":"/Pq8LmN2","qr_url":"/Pq8LmN2/qr","headers":[],"expires_at":"2027-01-10 12:00:00","pointable":true,"points_to":"k3TqW0z"}
+```
+
+- **Who:** only a caller with the `lonk-admin` role. Everyone else gets
+  `403`, whether or not the link exists. With authentication off the route
+  answers `404`: there are no admins.
+- **Which links:** only one created with `"pointable": true`, expired or
+  not. Otherwise `409`, `{"error":"this link does not allow pointers"}`.
+  Whether a link is pointable is decided when it is created and never
+  changes: the creator's `pointable` member if given, else the server's
+  `LONK_POINTABLE_DEFAULT`. Links made before this feature are not
+  pointable. A link that is says so with `"pointable": true` in create,
+  list and lookup responses.
+- **What the pointer gets:** the destination, response headers, `ref`
+  setting, metadata and pointability of the link it points at. Its slug,
+  its owner (the admin who made it) and its expiry are its own:
+  `expires_in` is optional and works as on a new link, and without it the
+  pointer never expires. The body may be `{}`.
+- **It is a copy, taken at that moment.** Deleting the old link later does
+  not affect the pointer. `points_to` records the old link's slug for
+  reference and may name a link that no longer exists. A pointer made from
+  a pointer records the original's slug.
+- A link created with `ref` adds the *pointer's* slug to the destination,
+  and `GET /api/links/<pointer>` returns the copied metadata, so a
+  destination that looks links up needs no change.
+- The old link's owner does not own the pointer: they do not see it in
+  their list and cannot delete it. They can still delete their own link.
+
+Since a pointer brings an expired destination back, a creator who wants an
+expiry to be final should leave `pointable` off (and the server default
+off).
 
 ### `GET /<id>/status`
 

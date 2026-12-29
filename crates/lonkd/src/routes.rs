@@ -12,7 +12,7 @@ use crate::db::{gen_slug, Db, Extras, ListFilter, Owner};
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
 use lonk_core::types::{
-  CreateLinkReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp, Whoami,
+  CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, StatusResp, ValidResp, Whoami,
 };
 use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
@@ -164,6 +164,7 @@ pub fn create_link(
     expires_at,
     metadata: metadata_json.as_deref(),
     ref_param: ref_param.as_deref(),
+    pointable: body.pointable.unwrap_or(settings.pointable_default),
   };
   // The slug is drawn before, and independently of, anything in the request.
   for _ in 0..8 {
@@ -176,7 +177,9 @@ pub fn create_link(
         metadata: metadata_json
           .as_deref()
           .and_then(|json| serde_json::from_str(json).ok()),
+        pointable: extras.pointable,
         ref_param,
+        points_to: None,
         expires_at: expires_at.map(lonk_core::expiry::format_utc),
         short_url: format!("/{id}"),
         qr_url: format!("/{id}/qr"),
@@ -409,6 +412,83 @@ pub fn get_link(
   } else {
     Err(not_found())
   }
+}
+
+/// A pointer: a new link, owned by the admin who makes it, that carries
+/// everything link `<id>` does (destination, headers, ref, metadata) except
+/// its expiry. It is how a link that has expired gets a working successor.
+/// Admins only, and only for a link whose creator allowed it (`pointable`).
+/// The copy is taken now, so the pointer survives the original's deletion.
+/// Not available while auth is off: there are no admins.
+#[rocket::post("/api/links/<id>/pointers", data = "<body>")]
+pub fn create_pointer(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  id: &str,
+  body: Json<CreatePointerReq>,
+) -> Result<status::Created<Json<LinkResp>>, ApiError> {
+  let Access::Principal(who) = admit(gate, auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  // Before looking at the link, so the answer says nothing about it.
+  if !who.is_admin() {
+    return Err(api_error(
+      Status::Forbidden,
+      "creating a pointer requires the lonk-admin role",
+    ));
+  }
+  let expires_at = match body.expires_in {
+    Some(secs) => {
+      lonk_core::expiry::validate_expires_in(secs)
+        .map_err(|e| api_error(Status::BadRequest, &e))?;
+      Some(crate::db::now() + secs as i64)
+    }
+    None => None,
+  };
+  match db.get_detail(id).map_err(db_error)? {
+    None => return Err(not_found()),
+    Some(target) if !target.link.pointable => {
+      return Err(api_error(
+        Status::Conflict,
+        "this link does not allow pointers",
+      ))
+    }
+    Some(_) => {}
+  }
+  let owner = Owner {
+    sub: &who.sub,
+    client: &who.client_id,
+  };
+  for _ in 0..8 {
+    let new_id = gen_slug(7);
+    if !db
+      .insert_pointer(&new_id, id, owner, expires_at)
+      .map_err(db_error)?
+    {
+      continue;
+    }
+    let Some(made) = db.get_detail(&new_id).map_err(db_error)? else {
+      break;
+    };
+    let resp = LinkResp {
+      short_url: format!("/{new_id}"),
+      qr_url: format!("/{new_id}/qr"),
+      id: new_id,
+      url: made.link.url,
+      headers: made.link.headers,
+      expires_at: made.link.expires_at,
+      metadata: made.metadata,
+      ref_param: made.link.ref_param,
+      pointable: made.link.pointable,
+      points_to: made.link.points_to,
+    };
+    return Ok(status::Created::new(resp.short_url.clone()).body(Json(resp)));
+  }
+  Err(api_error(
+    Status::InternalServerError,
+    "could not create the pointer",
+  ))
 }
 
 /// Who the caller is and which lonk roles they hold, so a UI can show what

@@ -57,6 +57,14 @@ pub struct Cli {
   #[arg(long = "no-ref")]
   pub no_ref: bool,
 
+  /// Let an admin later create a pointer to the created link(s): a new
+  /// link that takes over from this one, e.g. after it expires
+  #[arg(long, conflicts_with = "no_pointable")]
+  pub pointable: bool,
+  /// Do not allow pointers, whatever the profile or the server defaults to
+  #[arg(long = "no-pointable")]
+  pub no_pointable: bool,
+
   #[command(subcommand)]
   pub cmd: Option<Cmd>,
 }
@@ -88,6 +96,10 @@ pub enum Cmd {
     /// Stop doing so
     #[arg(long = "no-ref")]
     no_ref: bool,
+    /// Whether links made with this profile allow pointers: yes, no, or
+    /// server to leave it to the server's default
+    #[arg(long, value_name = "yes|no|server")]
+    pointable: Option<String>,
   },
   /// Check whether a short link's destination is alive
   Status {
@@ -131,6 +143,17 @@ pub enum Cmd {
   Show {
     /// Slug or full short URL
     target: String,
+  },
+  /// Create a new link that takes over from an existing one, expired or
+  /// not: same destination, headers and metadata, its own expiry (needs
+  /// the admin role, and a link that allows pointers)
+  Point {
+    /// Slug or full short URL of the link to point at
+    target: String,
+    /// Make the new link stop working after this long; "never" overrides a
+    /// profile default
+    #[arg(long, value_name = "DURATION")]
+    expires: Option<String>,
   },
   /// Delete links you created
   Rm {
@@ -288,6 +311,36 @@ mod tests {
       .cmd
     {
       Some(Cmd::Show { target }) => assert_eq!(target, "Ab3dEf9"),
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn parses_pointable_and_point() {
+    let cli = Cli::try_parse_from(["lonk", "--pointable", "https://a.example"]).unwrap();
+    assert!(cli.pointable && !cli.no_pointable);
+    let cli = Cli::try_parse_from(["lonk", "--no-pointable", "https://a.example"]).unwrap();
+    assert!(cli.no_pointable && !cli.pointable);
+    assert!(
+      Cli::try_parse_from(["lonk", "--pointable", "--no-pointable", "https://a.example"]).is_err()
+    );
+    match Cli::try_parse_from(["lonk", "setup", "--pointable", "yes"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Setup { pointable, .. }) => assert_eq!(pointable.as_deref(), Some("yes")),
+      other => panic!("{other:?}"),
+    }
+    match Cli::try_parse_from(["lonk", "point", "Ab3dEf9", "--expires", "7d"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Point { target, expires }) => {
+        assert_eq!(
+          (target.as_str(), expires.as_deref()),
+          ("Ab3dEf9", Some("7d"))
+        )
+      }
       other => panic!("{other:?}"),
     }
   }

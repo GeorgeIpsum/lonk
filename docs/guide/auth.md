@@ -292,8 +292,9 @@ for that request.
 `lonkd` reads role names from the token's `roles` claim:
 
 - **`lonk-user`** may create links, and list, probe and delete *their own*.
-- **`lonk-admin`** may also list, probe and delete anyone's, and read
-  anyone's metadata.
+- **`lonk-admin`** may also list, probe and delete anyone's, read
+  anyone's metadata, and create [pointers](server.md#post-apilinksidpointers)
+  to links whose creators allowed it.
 - **`lonk-reader`** may look up any link that has not expired by its slug
   (`GET /api/links/ID`), metadata included, and nothing else: every other
   route answers `403`. It cannot list, so it has to be told the slug. The
@@ -308,7 +309,7 @@ realm with other applications does not hand their users link creation.
 | Role | The page shows |
 | --- | --- |
 | `lonk-user` | The form for creating links, and **Your links** with a delete button on each. |
-| `lonk-admin` | The same, plus: a **Details** button on each link that shows it in full, **including its metadata**; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
+| `lonk-admin` | The same, plus: a **Details** button on each link that shows it in full, **including its metadata**, with a **Create pointer** button if the link allows pointers; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
 | `lonk-reader` only | **Look up a link** and nothing else: no form and no list. A lookup shows the destination, dates, creator and `ref` parameter of any link that has not expired, and **not** its metadata. |
 
 The page asks the server who is signed in (`GET /api/whoami`, which
@@ -336,6 +337,7 @@ GET    /api/links?owner=SUB          admin: one owner's links
 GET    /api/links?all=true           admin: every link, unowned ones included
 GET    /api/whoami                   the caller's sub, client and lonk roles; any role
 GET    /api/links/ID                 one link with its metadata; owner, admin or reader
+POST   /api/links/ID/pointers        admin: a new link that takes over from a pointable one
 DELETE /api/links/ID                 204; owner or admin
 ```
 

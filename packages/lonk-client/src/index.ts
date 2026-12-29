@@ -18,6 +18,17 @@ export interface CreateLinkRequest {
    * `lonk`), or a name of your own.
    */
   ref?: boolean | string;
+  /**
+   * Whether an admin may later create a pointer to this link (a new link
+   * that takes over from it). Omit for the server's default. Cannot be
+   * changed afterwards.
+   */
+  pointable?: boolean;
+}
+
+export interface CreatePointerRequest {
+  /** Seconds from now until the pointer stops working. Omit for one that never expires. */
+  expires_in?: number;
 }
 
 export interface LinkResponse {
@@ -32,6 +43,10 @@ export interface LinkResponse {
   metadata?: Record<string, unknown>;
   /** Name of the query parameter that carries the slug to the destination. */
   ref?: string;
+  /** Present and `true` if an admin may create pointers to this link. */
+  pointable?: boolean;
+  /** For a pointer: the slug of the link it was copied from, which may no longer exist. */
+  points_to?: string;
 }
 
 export interface ValidResponse {
@@ -64,6 +79,10 @@ export interface LinkSummary {
   expired?: boolean;
   /** Name of the query parameter that carries the slug to the destination. */
   ref?: string;
+  /** Present and `true` if an admin may create pointers to this link. */
+  pointable?: boolean;
+  /** For a pointer: the slug of the link it was copied from, which may no longer exist. */
+  points_to?: string;
 }
 
 /** The caller as the server sees them, from `whoami`. */
@@ -152,6 +171,13 @@ export interface LonkClient {
    * show. Only on a server with auth on (404 otherwise).
    */
   whoami(): Promise<Whoami>;
+  /**
+   * Create a pointer: a new link, owned by the caller, with the destination,
+   * headers, ref and metadata of link `id` (expired or not) and an expiry
+   * of its own. Needs the `lonk-admin` role and a link that is `pointable`
+   * (409 otherwise).
+   */
+  createPointer(id: string, req?: CreatePointerRequest): Promise<LinkResponse>;
   /** Delete one of the caller's links. Only on a server with auth on. */
   deleteLink(id: string): Promise<void>;
   /** How to log in to this server, or `null` if it has auth off. */
@@ -223,6 +249,8 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
       return authed<LinkSummary[]>('GET', `${base}/api/links${suffix}`);
     },
     getLink: (id) => authed<LinkDetail>('GET', `${base}/api/links/${encodeURIComponent(id)}`),
+    createPointer: (id, req = {}) =>
+      authed<LinkResponse>('POST', `${base}/api/links/${encodeURIComponent(id)}/pointers`, req),
     whoami: () => authed<Whoami>('GET', `${base}/api/whoami`),
     deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
     authMetadata: async () => {

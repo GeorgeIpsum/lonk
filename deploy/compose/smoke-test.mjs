@@ -230,6 +230,37 @@ try {
   check('a reader cannot list links', res.status === 403, `status ${res.status}`);
   res = await api(readerKey, readerTok, 'DELETE', `/api/links/${tagged.id}`);
   check('a reader cannot delete links', res.status === 403, `status ${res.status}`);
+  // --- pointers -------------------------------------------------------------
+  res = await api(otherKey, otherTok, 'POST', `/api/links/${tagged.id}/pointers`, {});
+  check('an admin cannot point at a link that does not allow it', res.status === 409, `status ${res.status}`);
+  res = await api(key, token, 'POST', '/api/links', {
+    url: 'https://example.com/pointed', metadata: { order: 8 }, pointable: true, expires_in: 1,
+  });
+  const pointable = await res.json();
+  check('a link can allow pointers', res.status === 201 && pointable.pointable === true, JSON.stringify(pointable));
+  res = await api(key, token, 'POST', `/api/links/${pointable.id}/pointers`, {});
+  check('its owner cannot create a pointer', res.status === 403, `status ${res.status}`);
+  await new Promise((resolve) => setTimeout(resolve, 2100));
+  res = await fetch(`${LONK}/${pointable.id}`, { redirect: 'manual' });
+  check('the link expires', res.status === 404, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'POST', `/api/links/${pointable.id}/pointers`, { expires_in: 3600 });
+  const pointer = await res.json();
+  check('an admin points a new link at the expired one',
+    res.status === 201 && pointer.points_to === pointable.id && pointer.metadata?.order === 8 && pointer.id !== pointable.id,
+    JSON.stringify(pointer));
+  res = await fetch(`${LONK}/${pointer.id}`, { redirect: 'manual' });
+  check('the pointer redirects where the old link did',
+    res.status === 303 && res.headers.get('location') === 'https://example.com/pointed');
+  res = await fetch(`${LONK}/${pointable.id}`, { redirect: 'manual' });
+  check('the old short link stays expired', res.status === 404, `status ${res.status}`);
+  res = await api(key, token, 'DELETE', `/api/links/${pointable.id}`);
+  check('the owner deletes the old link', res.status === 204, `status ${res.status}`);
+  res = await api(readerKey, readerTok, 'GET', `/api/links/${pointer.id}`);
+  check('the pointer and its metadata outlive the old link',
+    res.status === 200 && (await res.json()).metadata?.order === 8, `status ${res.status}`);
+  res = await api(otherKey, otherTok, 'DELETE', `/api/links/${pointer.id}`);
+  check('the admin tidies the pointer away', res.status === 204, `status ${res.status}`);
+
   res = await api(key, token, 'DELETE', `/api/links/${tagged.id}`);
   check('the owner tidies the link away', res.status === 204, `status ${res.status}`);
 
