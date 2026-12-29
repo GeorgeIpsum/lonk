@@ -74,6 +74,16 @@ before installing it, e.g.:
 
 ## Exposing beyond localhost
 
+**Turn on [authentication](auth.md) first.** Without it, anyone who can
+reach `lonkd` can create links under your domain and attach response
+headers to them, and `lonkd` warns about this at startup when it is bound
+to a non-loopback address. The container image binds `0.0.0.0` by default,
+so this applies to every Docker deployment. `deploy/compose/` runs `lonkd`
+together with Keycloak with authentication already on.
+
+The rest of this section describes what is exposed while authentication is
+off.
+
 Both deploy files show `ROCKET_ADDRESS=0.0.0.0` as a commented-out
 option. Before uncommenting it, know what you're exposing: `GET
 /<id>/status` makes `lonkd` issue a live HEAD/GET request to whatever URL

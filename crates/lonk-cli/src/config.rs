@@ -11,6 +11,47 @@ pub struct Config {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Profile {
   pub base_url: String,
+  /// OAuth client this profile logs in as; absent when not logged in.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_id: Option<String>,
+  /// Token issuer pinned at login.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub issuer: Option<String>,
+  /// A person logged in through a browser, as opposed to a machine client.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub interactive: bool,
+  /// Extra CA certificate (PEM file) to trust for this server and its issuer.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ca_cert: Option<String>,
+  /// TLS client certificate and key (PEM files) this profile logs in with,
+  /// instead of a DPoP key.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_cert: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub client_key: Option<String>,
+}
+
+impl Profile {
+  pub fn new(base_url: String) -> Self {
+    Profile {
+      base_url,
+      client_id: None,
+      issuer: None,
+      interactive: false,
+      ca_cert: None,
+      client_cert: None,
+      client_key: None,
+    }
+  }
+
+  /// Forget the login, keeping the server and its CA.
+  pub fn log_out(&mut self) {
+    self.client_id = None;
+    self.issuer = None;
+    self.interactive = false;
+    self.client_cert = None;
+    self.client_key = None;
+  }
 }
 
 pub fn config_path() -> PathBuf {
@@ -58,14 +99,18 @@ mod tests {
     let mut cfg = Config::default();
     cfg.profiles.insert(
       "default".into(),
-      Profile {
-        base_url: "https://s.example.com".into(),
-      },
+      Profile::new("https://s.example.com".into()),
     );
     cfg.profiles.insert(
       "work".into(),
       Profile {
         base_url: "https://links.corp.example".into(),
+        client_id: Some("build-server".into()),
+        issuer: Some("https://id.corp.example/realms/lonk".into()),
+        interactive: true,
+        ca_cert: Some("/etc/lonk/ca.pem".into()),
+        client_cert: Some("/etc/lonk/client.pem".into()),
+        client_key: Some("/etc/lonk/client.key".into()),
       },
     );
     cfg.save(&path).unwrap();
@@ -73,6 +118,27 @@ mod tests {
     assert_eq!(loaded, cfg);
     assert_eq!(loaded.base_url("work"), Some("https://links.corp.example"));
     assert_eq!(loaded.base_url("nope"), None);
+  }
+
+  #[test]
+  fn config_written_before_login_existed_still_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+      &path,
+      "[profiles.default]\nbase_url = \"https://s.example.com\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load(&path).unwrap();
+    assert_eq!(
+      cfg.profiles["default"],
+      Profile::new("https://s.example.com".into())
+    );
+    // And a logged-out profile serializes without the login keys.
+    cfg.save(&path).unwrap();
+    assert!(!std::fs::read_to_string(&path)
+      .unwrap()
+      .contains("client_id"));
   }
 
   #[test]

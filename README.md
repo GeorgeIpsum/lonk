@@ -24,6 +24,40 @@ set `LONK_DB` to override the path.
 | `GET /<id>/qr`      | SVG QR code for the short link                             |
 | `GET /<id>/status`  | Live dead-link check → `200` with `{id, url, alive, http_status?, error?}`; `404` if the slug is unknown |
 
+### Authentication
+
+Off by default, which suits localhost. Before exposing `lonkd`, set
+`LONK_OIDC_ISSUER` (and `LONK_PUBLIC_URL`) to require OAuth access tokens
+for creating links. Tokens must be bound to a key held by the client
+(DPoP), so a leaked token cannot be reused and a client is revoked at the
+issuer without redeploying anything. Links record their creator, and
+`GET /api/links` / `DELETE /api/links/<id>` let callers manage their own.
+
+```bash
+cd deploy/compose && cp .env.example .env   # set KC_BOOTSTRAP_ADMIN_PASSWORD
+docker compose up -d --build                # lonkd + Keycloak, auth on
+```
+
+The CLI logs in as a machine client with a key it generates itself:
+
+```bash
+lonk keygen > machine.pub.jwk                               # on the machine
+deploy/compose/add-machine.sh build-server machine.pub.jwk  # on the server host
+lonk login --client-id build-server                         # on the machine
+lonk list                                                   # links you created
+lonk rm Ab3dEf9
+```
+
+Machines that already have TLS client certificates can use those instead
+(`lonk login --client-id <id> --cert … --key …`); `compose.mtls.yml` adds a
+Caddy front that verifies them.
+
+People sign in through a browser: the web UI shows **Sign in** and lists
+your own links, and plain `lonk login` gives you a page and a code to
+confirm. `deploy/compose/add-user.sh <name>` creates an account.
+
+See the [authentication guide](docs/guide/auth.md).
+
 ### Custom response headers
 
 Headers stored on a link are attached to the **303 redirect response** —
@@ -82,6 +116,8 @@ npm install && npm run build               # build lonk-client + the web UI (req
 cargo test --workspace                     # unit + integration tests
 cd e2e && npm test                         # Playwright e2e (builds the UI, spawns lonkd)
 cd e2e && BASE_URL=https://s.example.com npm test   # against a deployed instance
+# sign-in tests, against the Compose stack from deploy/compose (see the file's header)
+cd e2e && LONK_E2E_AUTH=1 BASE_URL=http://localhost:8000 npx playwright test auth
 ```
 
 Building `lonkd` requires `web/dist` to exist — `build.rs` fails with the
@@ -131,5 +167,5 @@ worth picking up:
 - **[Frontend & tooling hygiene](plans/future/frontend-and-tooling-hygiene.md)**
   — client robustness and test-cleanup nits.
 - **[Untrusted-deployment hardening](plans/future/untrusted-multi-user-hardening.md)**
-  — SSRF/open-redirect/rate-limit/auth policy, needed only if lonk ever
+  — SSRF/open-redirect/rate-limit policy, needed only if lonk ever
   serves link creators you don't trust.

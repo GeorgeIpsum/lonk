@@ -1,0 +1,49 @@
+# Overlay: HTTPS for both services through Caddy, with TLS client
+# certificates as a second way for machines to authenticate (RFC 8705).
+#
+#   ./make-certs.sh
+#   echo 'COMPOSE_FILE=compose.yml:compose.mtls.yml' >> .env
+#   docker compose up -d --build
+#
+# Keycloak is then at https://localhost:8443 and lonkd at
+# https://localhost:8444; the plain-HTTP ports of compose.yml are no longer
+# published, so Caddy is the only way in.
+services:
+  keycloak:
+    command:
+      - start-dev
+      - --import-realm
+      # Read the client certificate Caddy forwards (base64 DER, the format
+      # Keycloak's haproxy provider expects).
+      - --spi-x509cert-lookup--provider=haproxy
+      - --spi-x509cert-lookup--haproxy--ssl-client-cert=SSL_CLIENT_CERT
+    environment:
+      KC_HOSTNAME: ${KEYCLOAK_URL:-https://localhost:8443}
+      KC_PROXY_HEADERS: xforwarded
+      LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-https://localhost:8444}
+    ports: !reset []
+
+  lonkd:
+    environment:
+      LONK_OIDC_ISSUER: ${KEYCLOAK_URL:-https://localhost:8443}/realms/lonk
+      LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-https://localhost:8444}
+      # Trust this header for the client certificate. Safe only because
+      # nothing but Caddy can reach lonkd here, and Caddy always overwrites it.
+      LONK_MTLS_CERT_HEADER: X-Client-Cert
+    ports: !reset []
+
+  caddy:
+    image: caddy:2
+    depends_on:
+      - keycloak
+      - lonkd
+    ports:
+      - "${KEYCLOAK_TLS_BIND:-127.0.0.1:8443}:8443"
+      - "${LONK_TLS_BIND:-127.0.0.1:8444}:8444"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Only what Caddy needs: never the CA key or client keys.
+      - ./certs/ca.pem:/certs/ca.pem:ro
+      - ./certs/server.pem:/certs/server.pem:ro
+      - ./certs/server.key:/certs/server.key:ro
+    restart: unless-stopped

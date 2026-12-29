@@ -25,6 +25,10 @@ single SQLite file.
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
+Authentication is off unless `LONK_OIDC_ISSUER` is set; that variable and
+the other `LONK_OIDC_*` settings are covered in
+[Authentication](auth.md#configuration).
+
 `LONK_CONFIG_DIR` and `LONK_DB` are independent: `LONK_CONFIG_DIR` only
 matters for computing the *default* database path (and, for the CLI, its
 `config.toml`); setting `LONK_DB` directly overrides that computation
@@ -39,6 +43,14 @@ entirely.
 | `GET /<id>`          | `303` redirect to the original URL, carrying the link's custom response headers. |
 | `GET /<id>/qr`       | SVG QR code that encodes the short link's URL.              |
 | `GET /<id>/status`   | Live dead-link check against the stored destination.        |
+| `GET /api/links`     | The caller's links. Only when [authentication](auth.md) is on. |
+| `DELETE /api/links/<id>` | Delete a link. Only when authentication is on.          |
+| `GET /.well-known/oauth-protected-resource` | Which issuer to get tokens from. Only when authentication is on. |
+
+The examples below are against a server with authentication off. With it
+on, `POST /api/links` and `GET /<id>/status` also need a token and a proof,
+and a request without them gets `401`; see
+[Authentication](auth.md#calling-the-api).
 
 All error responses share one shape: `{"error": "<message>"}`, with an
 HTTP status appropriate to the failure (`400` for validation errors, `404`
@@ -192,8 +204,10 @@ content-type: application/json
 
 The probe is HEAD, falling back to a one-shot GET on `405`/`501`, up to 5
 redirects, 5s timeout; `alive` is true when the final response is `2xx`.
-**Note:** anyone who can reach your `lonkd` can use `/status` to make it
-issue requests to any URL that's ever been shortened and observe whether
-it answered — on a self-hosted instance this is the same trust level as
-being able to create links, but it's worth knowing before binding
-`ROCKET_ADDRESS` beyond localhost (see [Deployment](deployment.md)).
+**Note:** with authentication off, anyone who can reach your `lonkd` can
+use `/status` to make it issue requests to any URL that's ever been
+shortened and observe whether it answered — on a self-hosted instance this
+is the same trust level as being able to create links, but it's worth
+knowing before binding `ROCKET_ADDRESS` beyond localhost (see
+[Deployment](deployment.md)). With [authentication](auth.md) on, only a
+link's owner or an admin can probe it.

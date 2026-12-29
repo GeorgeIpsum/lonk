@@ -39,7 +39,12 @@ problems under a different trust model:
 ## Also in scope if this is ever built
 
 - Rate limiting on `POST /api/links` and `/status`.
-- Auth on link creation (the current API is unauthenticated by design).
+
+Auth on link creation is no longer part of this document: it is designed in
+`plans/2026-12-27-oauth-dpop-auth-design.md` and its first phase is built.
+With auth on, `/status` is limited to a link's owner or an admin, which
+narrows the probe oracle to callers who hold a token but does not remove
+the SSRF concern for them.
 
 ## Trigger
 

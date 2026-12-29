@@ -8,8 +8,9 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, Db};
-use lonk_core::types::{CreateLinkReq, LinkResp, StatusResp, ValidResp};
+use crate::db::{gen_slug, Db, ListFilter, Owner};
+use lonk_core::types::{CreateLinkReq, LinkResp, LinkSummary, StatusResp, ValidResp};
+use lonkd_auth::{Access, Auth, AuthError};
 
 #[derive(Serialize)]
 #[serde(crate = "rocket::serde")]
@@ -17,15 +18,49 @@ pub struct ErrorBody {
   pub error: String,
 }
 
-pub type ApiError = status::Custom<Json<ErrorBody>>;
+/// A JSON `{"error": …}` body with a status, plus a `WWW-Authenticate`
+/// challenge on auth failures.
+pub struct ApiError {
+  status: Status,
+  error: String,
+  challenge: Option<String>,
+}
+
+impl<'r> rocket::response::Responder<'r, 'static> for ApiError {
+  fn respond_to(self, req: &'r rocket::Request<'_>) -> rocket::response::Result<'static> {
+    let mut res = Json(ErrorBody { error: self.error }).respond_to(req)?;
+    res.set_status(self.status);
+    if let Some(challenge) = self.challenge {
+      res.set_raw_header("WWW-Authenticate", challenge);
+    }
+    Ok(res)
+  }
+}
 
 pub fn api_error(status: Status, msg: &str) -> ApiError {
-  status::Custom(
+  ApiError {
     status,
-    Json(ErrorBody {
-      error: msg.to_string(),
-    }),
-  )
+    error: msg.to_string(),
+    challenge: None,
+  }
+}
+
+/// What the `Access` guard produced; routes turn a failure into a response
+/// with `admit` so it carries the JSON body and the challenge.
+pub type Gate = Result<Access, AuthError>;
+
+fn admit(gate: Gate, auth: &Auth) -> Result<Access, ApiError> {
+  gate.map_err(|e| ApiError {
+    status: Status::from_code(e.status()).unwrap_or(Status::InternalServerError),
+    challenge: auth
+      .config()
+      .and_then(|cfg| e.challenge(&cfg.metadata_url())),
+    error: e.description,
+  })
+}
+
+fn not_found() -> ApiError {
+  api_error(Status::NotFound, "no such link")
 }
 
 fn db_error(_: rusqlite::Error) -> ApiError {
@@ -54,8 +89,18 @@ impl<'r> rocket::response::Responder<'r, 'static> for RedirectWithHeaders {
 #[rocket::post("/api/links", data = "<body>")]
 pub fn create_link(
   db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
   body: Json<CreateLinkReq>,
 ) -> Result<status::Created<Json<LinkResp>>, ApiError> {
+  let access = admit(gate, auth)?;
+  let owner = match &access {
+    Access::Open => None,
+    Access::Principal(p) => Some(Owner {
+      sub: &p.sub,
+      client: &p.client_id,
+    }),
+  };
   let body = body.into_inner();
   let parsed = lonk_core::validate_url(&body.url)
     .map_err(|e| api_error(Status::BadRequest, &e.to_string()))?;
@@ -74,7 +119,7 @@ pub fn create_link(
   for _ in 0..8 {
     let id = gen_slug(7);
     if db
-      .insert(&id, parsed.as_str(), &headers_json)
+      .insert(&id, parsed.as_str(), &headers_json, owner)
       .map_err(db_error)?
     {
       let resp = LinkResp {
@@ -176,11 +221,26 @@ fn check_destination(url: &str) -> (bool, Option<u16>, Option<String>) {
   }
 }
 
+/// With auth on, only a link's owner or an admin may probe it or delete it.
+/// Everyone else gets the same 404 as for a slug that does not exist.
+fn may_manage(access: &Access, owner_sub: Option<&str>) -> bool {
+  match access {
+    Access::Open => true,
+    Access::Principal(p) => p.is_admin() || owner_sub == Some(p.sub.as_str()),
+  }
+}
+
 #[rocket::get("/<id>/status")]
-pub async fn link_status(db: &State<Db>, id: &str) -> Result<Json<StatusResp>, ApiError> {
-  let url = match db.get_url(id).map_err(db_error)? {
-    Some(url) => url,
-    None => return Err(api_error(Status::NotFound, "no such link")),
+pub async fn link_status(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  id: &str,
+) -> Result<Json<StatusResp>, ApiError> {
+  let access = admit(gate, auth)?;
+  let url = match db.get_url_owner(id).map_err(db_error)? {
+    Some((url, owner)) if may_manage(&access, owner.as_deref()) => url,
+    _ => return Err(not_found()),
   };
   let check_url = url.clone();
   // ureq is blocking; keep the 5s worst case off Rocket's async workers.
@@ -195,6 +255,66 @@ pub async fn link_status(db: &State<Db>, id: &str) -> Result<Json<StatusResp>, A
     http_status,
     error,
   }))
+}
+
+const LIST_DEFAULT_LIMIT: u32 = 100;
+const LIST_MAX_LIMIT: u32 = 500;
+
+/// The caller's links, newest first. Admins may pass `owner=<sub>` for
+/// someone else's or `all=true` for every link, unowned ones included.
+/// Not available while auth is off: there are no owners to list by.
+#[rocket::get("/api/links?<owner>&<all>&<before>&<limit>")]
+pub fn list_links(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  owner: Option<&str>,
+  all: Option<bool>,
+  before: Option<&str>,
+  limit: Option<u32>,
+) -> Result<Json<Vec<LinkSummary>>, ApiError> {
+  let Access::Principal(who) = admit(gate, auth)? else {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  };
+  let filter = match (all.unwrap_or(false), owner) {
+    (true, _) => ListFilter::All,
+    (false, Some(sub)) => ListFilter::Owner(sub),
+    (false, None) => ListFilter::Owner(&who.sub),
+  };
+  if filter != ListFilter::Owner(&who.sub) && !who.is_admin() {
+    return Err(api_error(
+      Status::Forbidden,
+      "listing other owners' links requires the lonk-admin role",
+    ));
+  }
+  let limit = limit.unwrap_or(LIST_DEFAULT_LIMIT).clamp(1, LIST_MAX_LIMIT);
+  db.list(filter, before, limit).map(Json).map_err(db_error)
+}
+
+#[rocket::delete("/api/links/<id>")]
+pub fn delete_link(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  gate: Gate,
+  id: &str,
+) -> Result<Status, ApiError> {
+  let access = admit(gate, auth)?;
+  if access == Access::Open {
+    return Err(api_error(Status::NotFound, "Not Found"));
+  }
+  match db.get_url_owner(id).map_err(db_error)? {
+    Some((_, owner)) if may_manage(&access, owner.as_deref()) => {}
+    _ => return Err(not_found()),
+  }
+  db.delete(id).map_err(db_error)?;
+  Ok(Status::NoContent)
+}
+
+/// RFC 9728 metadata telling clients which issuer to get tokens from.
+/// 404 while auth is off, which is how clients tell.
+#[rocket::get("/.well-known/oauth-protected-resource")]
+pub fn auth_metadata(auth: &State<Auth>) -> Option<Json<serde_json::Value>> {
+  auth.config().map(|cfg| Json(cfg.metadata()))
 }
 
 /// "https" when a proxy says so via X-Forwarded-Proto, else "http".

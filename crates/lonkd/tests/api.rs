@@ -2,7 +2,7 @@ use rocket::http::{ContentType, Header, Status};
 use rocket::local::blocking::Client;
 
 fn client() -> Client {
-  Client::tracked(lonkd::rocket_app(":memory:")).expect("valid rocket instance")
+  Client::tracked(lonkd::rocket_app(":memory:", None)).expect("valid rocket instance")
 }
 
 #[test]
@@ -228,4 +228,44 @@ fn status_unknown_id_is_404() {
   let client = client();
   let res = client.get("/zzzzzzz/status").dispatch();
   assert_eq!(res.status(), Status::NotFound);
+}
+
+#[test]
+fn owner_routes_and_auth_metadata_do_not_exist_while_auth_is_off() {
+  let client = client();
+  let res = client
+    .post("/api/links")
+    .header(ContentType::JSON)
+    .body(r#"{"url": "https://example.com/keep"}"#)
+    .dispatch();
+  let body: serde_json::Value = res.into_json().expect("json body");
+  let id = body["id"].as_str().unwrap().to_string();
+
+  assert_eq!(
+    client.get("/api/links").dispatch().status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    client.get("/api/links?all=true").dispatch().status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    client
+      .delete(format!("/api/links/{id}"))
+      .dispatch()
+      .status(),
+    Status::NotFound
+  );
+  // The anonymous delete must not have removed anything.
+  assert_eq!(
+    client.get(format!("/{id}")).dispatch().status(),
+    Status::SeeOther
+  );
+  assert_eq!(
+    client
+      .get("/.well-known/oauth-protected-resource")
+      .dispatch()
+      .status(),
+    Status::NotFound
+  );
 }

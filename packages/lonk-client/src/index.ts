@@ -27,6 +27,59 @@ export interface StatusResponse {
   error?: string;
 }
 
+/** One of the caller's links, as listed by `listLinks`. */
+export interface LinkSummary {
+  id: string;
+  url: string;
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. */
+  created_at: string;
+  headers: HeaderPair[];
+  /** Issuer subject of the creator; absent on links made before auth was on. */
+  owner_sub?: string;
+  /** OAuth client the creator used. */
+  owner_client?: string;
+}
+
+export interface ListLinksOptions {
+  /** Every link, whoever owns it. Needs the `lonk-admin` role. */
+  all?: boolean;
+  /** Another owner's links, by issuer subject. Needs the `lonk-admin` role. */
+  owner?: string;
+  /** Page on: pass the `id` of the last link of the previous page. */
+  before?: string;
+  /** 1 to 500; the server defaults to 100. */
+  limit?: number;
+}
+
+/**
+ * What a server with auth on says about logging in to it (RFC 9728
+ * protected-resource metadata plus lonk's own members).
+ */
+export interface AuthMetadata {
+  resource: string;
+  /** The token issuer; lonk names exactly one. */
+  authorization_servers: string[];
+  dpop_bound_access_tokens_required: boolean;
+  tls_client_certificate_bound_access_tokens: boolean;
+  lonk_audience: string;
+  /** Public client a browser UI should sign in with. */
+  lonk_web_client_id: string;
+  /** Public client `lonk login` uses. */
+  lonk_cli_client_id: string;
+}
+
+/**
+ * Supplies the headers that authenticate one request, typically
+ * `Authorization: DPoP <token>` and a fresh `DPoP` proof. `url` is absolute
+ * when the page's location is known, since a proof has to name it.
+ */
+export type AuthHook = (method: string, url: string) => Promise<Record<string, string>>;
+
+export interface ClientOptions {
+  /** Called for every route that needs a login when the server has auth on. */
+  auth?: AuthHook;
+}
+
 /** Thrown for transport failures (no `status`) and non-2xx responses (with `status`). */
 export class LonkError extends Error {
   constructor(
@@ -42,6 +95,12 @@ export interface LonkClient {
   createLink(req: CreateLinkRequest): Promise<LinkResponse>;
   validateUrl(url: string): Promise<ValidResponse>;
   linkStatus(id: string): Promise<StatusResponse>;
+  /** The caller's own links, newest first. Only on a server with auth on. */
+  listLinks(options?: ListLinksOptions): Promise<LinkSummary[]>;
+  /** Delete one of the caller's links. Only on a server with auth on. */
+  deleteLink(id: string): Promise<void>;
+  /** How to log in to this server, or `null` if it has auth off. */
+  authMetadata(): Promise<AuthMetadata | null>;
   /** `${base}/${id}` — the short link itself. */
   shortUrl(id: string): string;
   /** `${base}/${id}/qr` — the SVG QR code. */
@@ -66,21 +125,57 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-const JSON_POST = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
-
 /**
  * Create a client for a lonk server. `baseUrl` defaults to "" (same-origin),
  * which is correct both for the bundled UI and for bespoke UIs served via
  * LONK_WEB_DIR. Pass e.g. "https://s.example.com" for cross-origin use.
+ * For a server with auth on, pass `{ auth }`.
  */
-export function createClient(baseUrl = ''): LonkClient {
+export function createClient(baseUrl = '', options: ClientOptions = {}): LonkClient {
   const base = baseUrl.replace(/\/+$/, '');
+
+  /** A request to a route that needs a login when auth is on. */
+  async function authed<T>(method: string, url: string, body?: unknown): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (options.auth) {
+      const absolute = typeof location === 'undefined' ? url : new URL(url, location.href).href;
+      Object.assign(headers, await options.auth(method, absolute));
+    }
+    return request<T>(url, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  }
+
   return {
-    createLink: (req) =>
-      request<LinkResponse>(`${base}/api/links`, { ...JSON_POST, body: JSON.stringify(req) }),
+    createLink: (req) => authed<LinkResponse>('POST', `${base}/api/links`, req),
     validateUrl: (url) =>
-      request<ValidResponse>(`${base}/api/valid`, { ...JSON_POST, body: JSON.stringify({ url }) }),
-    linkStatus: (id) => request<StatusResponse>(`${base}/${id}/status`),
+      request<ValidResponse>(`${base}/api/valid`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      }),
+    linkStatus: (id) => authed<StatusResponse>('GET', `${base}/${id}/status`),
+    listLinks: (opts = {}) => {
+      const query = new URLSearchParams();
+      if (opts.all) query.set('all', 'true');
+      if (opts.owner !== undefined) query.set('owner', opts.owner);
+      if (opts.before !== undefined) query.set('before', opts.before);
+      if (opts.limit !== undefined) query.set('limit', String(opts.limit));
+      const suffix = query.size ? `?${query}` : '';
+      return authed<LinkSummary[]>('GET', `${base}/api/links${suffix}`);
+    },
+    deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
+    authMetadata: async () => {
+      try {
+        return await request<AuthMetadata>(`${base}/.well-known/oauth-protected-resource`);
+      } catch (err) {
+        if (err instanceof LonkError && err.status === 404) return null;
+        throw err;
+      }
+    },
     shortUrl: (id) => `${base}/${id}`,
     qrUrl: (id) => `${base}/${id}/qr`,
   };
