@@ -18,7 +18,7 @@ lonk-core = { path = "../lonk-core" }
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.11"
-base64 = "0.22"
+base64 = "0.23"
 # Same rustls as ureq, for a custom CA and a TLS client certificate.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
