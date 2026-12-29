@@ -13,6 +13,10 @@
       {
         "name": "lonk-admin",
         "description": "May list, probe and delete any link."
+      },
+      {
+        "name": "lonk-reader",
+        "description": "May look up any live link by slug, metadata included, and nothing else."
       }
     ]
   },

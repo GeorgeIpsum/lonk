@@ -36,6 +36,27 @@ pub struct Cli {
   #[arg(long, value_name = "DURATION")]
   pub expires: Option<String>,
 
+  /// JSON object to store with the created link(s), or @FILE to read it
+  /// from a file; only API consumers can read it back (see `lonk show`)
+  #[arg(long, value_name = "JSON|@FILE")]
+  pub metadata: Option<String>,
+
+  /// Add the link's slug to the destination as a query parameter, so the
+  /// destination can tell which link was used; --ref=NAME picks the
+  /// parameter's name (default: the server's, normally "lonk")
+  #[arg(
+    long = "ref",
+    value_name = "NAME",
+    num_args = 0..=1,
+    require_equals = true,
+    default_missing_value = "",
+    conflicts_with = "no_ref"
+  )]
+  pub ref_param: Option<String>,
+  /// Do not add it, whatever the profile's default says
+  #[arg(long = "no-ref")]
+  pub no_ref: bool,
+
   #[command(subcommand)]
   pub cmd: Option<Cmd>,
 }
@@ -53,6 +74,20 @@ pub enum Cmd {
     /// "never" removes the default
     #[arg(long, value_name = "DURATION")]
     expires: Option<String>,
+    /// Add the slug to the destination of links made with this profile
+    /// (see `lonk --help`); --ref=NAME picks the parameter's name
+    #[arg(
+      long = "ref",
+      value_name = "NAME",
+      num_args = 0..=1,
+      require_equals = true,
+      default_missing_value = "",
+      conflicts_with = "no_ref"
+    )]
+    ref_param: Option<String>,
+    /// Stop doing so
+    #[arg(long = "no-ref")]
+    no_ref: bool,
   },
   /// Check whether a short link's destination is alive
   Status {
@@ -90,6 +125,12 @@ pub enum Cmd {
     /// Stop after this many links
     #[arg(long, value_name = "N", default_value_t = 100)]
     limit: u32,
+  },
+  /// Print one link as JSON, with its metadata (yours, or any live link
+  /// with the reader role)
+  Show {
+    /// Slug or full short URL
+    target: String,
   },
   /// Delete links you created
   Rm {
@@ -209,6 +250,44 @@ mod tests {
         assert_eq!(base_url, None);
         assert_eq!(expires.as_deref(), Some("never"));
       }
+      other => panic!("{other:?}"),
+    }
+  }
+
+  #[test]
+  fn parses_metadata_ref_and_show() {
+    let cli = Cli::try_parse_from([
+      "lonk",
+      "--metadata",
+      r#"{"a":1}"#,
+      "--ref",
+      "https://a.example",
+    ])
+    .unwrap();
+    assert_eq!(cli.metadata.as_deref(), Some(r#"{"a":1}"#));
+    assert_eq!(cli.ref_param.as_deref(), Some(""));
+    assert_eq!(cli.urls, vec!["https://a.example"]);
+
+    let cli = Cli::try_parse_from(["lonk", "--ref=via", "https://a.example"]).unwrap();
+    assert_eq!(cli.ref_param.as_deref(), Some("via"));
+    let cli = Cli::try_parse_from(["lonk", "--no-ref", "https://a.example"]).unwrap();
+    assert!(cli.no_ref && cli.ref_param.is_none());
+    assert!(Cli::try_parse_from(["lonk", "--ref", "--no-ref", "https://a.example"]).is_err());
+
+    match Cli::try_parse_from(["lonk", "setup", "--ref=via"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Setup {
+        ref_param, no_ref, ..
+      }) => assert_eq!((ref_param.as_deref(), no_ref), (Some("via"), false)),
+      other => panic!("{other:?}"),
+    }
+    match Cli::try_parse_from(["lonk", "show", "Ab3dEf9"])
+      .unwrap()
+      .cmd
+    {
+      Some(Cmd::Show { target }) => assert_eq!(target, "Ab3dEf9"),
       other => panic!("{other:?}"),
     }
   }

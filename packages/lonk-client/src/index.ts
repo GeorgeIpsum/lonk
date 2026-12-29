@@ -6,6 +6,18 @@ export interface CreateLinkRequest {
   headers?: HeaderPair[];
   /** Seconds from now until the link stops working. Omit for a link that never expires. */
   expires_in?: number;
+  /**
+   * An opaque JSON object stored with the link. Only `getLink` returns it;
+   * nothing a visitor of the short link can see reveals it. Needs a server
+   * with auth on. Not a place for secrets: it is stored as plain text.
+   */
+  metadata?: Record<string, unknown>;
+  /**
+   * Append the link's slug to the destination as a query parameter when the
+   * link is followed: `true` for the server's parameter name (normally
+   * `lonk`), or a name of your own.
+   */
+  ref?: boolean | string;
 }
 
 export interface LinkResponse {
@@ -16,6 +28,10 @@ export interface LinkResponse {
   headers: HeaderPair[];
   /** UTC, `YYYY-MM-DD HH:MM:SS`. Absent on a link that never expires. */
   expires_at?: string;
+  /** The metadata as stored, if any was sent. */
+  metadata?: Record<string, unknown>;
+  /** Name of the query parameter that carries the slug to the destination. */
+  ref?: string;
 }
 
 export interface ValidResponse {
@@ -46,6 +62,26 @@ export interface LinkSummary {
   expires_at?: string;
   /** Present and `true` once the link has passed `expires_at` and no longer redirects. */
   expired?: boolean;
+  /** Name of the query parameter that carries the slug to the destination. */
+  ref?: string;
+}
+
+/** The caller as the server sees them, from `whoami`. */
+export interface Whoami {
+  sub: string;
+  client: string;
+  /** Any of `lonk-user`, `lonk-admin`, `lonk-reader`. */
+  roles: string[];
+}
+
+/** One link as `getLink` returns it: a list row plus its metadata. */
+export interface LinkDetail extends LinkSummary {
+  /**
+   * Whatever the link's creator stored. Treat it as untrusted input, and if
+   * the slug reached you in a query parameter, check `url` is the URL you
+   * are serving before relying on it: anyone can put any slug there.
+   */
+  metadata?: Record<string, unknown>;
 }
 
 export interface ListLinksOptions {
@@ -105,6 +141,17 @@ export interface LonkClient {
   linkStatus(id: string): Promise<StatusResponse>;
   /** The caller's own links, newest first. Only on a server with auth on. */
   listLinks(options?: ListLinksOptions): Promise<LinkSummary[]>;
+  /**
+   * One link with its metadata: the caller's own, or with the `lonk-reader`
+   * role any live link. Rejects with status 404 for anything else, and on
+   * a server with auth off.
+   */
+  getLink(id: string): Promise<LinkDetail>;
+  /**
+   * Who the caller is and which lonk roles they hold, for deciding what to
+   * show. Only on a server with auth on (404 otherwise).
+   */
+  whoami(): Promise<Whoami>;
   /** Delete one of the caller's links. Only on a server with auth on. */
   deleteLink(id: string): Promise<void>;
   /** How to log in to this server, or `null` if it has auth off. */
@@ -175,6 +222,8 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
       const suffix = query.size ? `?${query}` : '';
       return authed<LinkSummary[]>('GET', `${base}/api/links${suffix}`);
     },
+    getLink: (id) => authed<LinkDetail>('GET', `${base}/api/links/${encodeURIComponent(id)}`),
+    whoami: () => authed<Whoami>('GET', `${base}/api/whoami`),
     deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
     authMetadata: async () => {
       try {

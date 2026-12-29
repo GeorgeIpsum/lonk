@@ -47,6 +47,18 @@ lonk setup --expires never        # back to permanent links
 See [Expiring links](#expiring-links) for the duration format and for
 overriding the default per link.
 
+**Default ref:** likewise, a profile can make every link carry its slug to
+its destination (see [`--ref`](#telling-the-destination-which-link-was-used---ref)):
+
+```bash
+lonk setup --ref                  # use the server's parameter name
+lonk setup --ref=via              # or one of your own
+lonk setup --no-ref               # back to plain links
+```
+
+Both defaults are your preferences, not the server's: they survive
+pointing the profile at a different server.
+
 **Private CA:** if the server's certificate is signed by a CA your system
 doesn't know, name it once and the profile trusts it for the server and for
 its token issuer:
@@ -141,6 +153,66 @@ link exists.
 If the server is too old to know about expiry, `lonk` says so and exits
 `2` rather than leave you with a permanent link you believe is temporary;
 the link it names was still created.
+
+## Metadata (`--metadata`, `show`)
+
+```bash
+lonk --metadata '{"campaign": "spring", "order": 1042}' https://example.com/a
+lonk --metadata @order.json https://example.com/a      # read it from a file
+```
+
+stores a JSON object with the link. It needs a server with
+[authentication](auth.md) on. Nothing about the short link shows it; it
+comes back only from the API, to you, to admins, and to clients with the
+read-only `lonk-reader` role:
+
+```bash
+lonk show Ab3xY7q            # or the full short URL
+```
+
+```json
+{
+  "created_at": "2026-12-28 10:00:00",
+  "headers": [],
+  "id": "Ab3xY7q",
+  "metadata": {
+    "campaign": "spring",
+    "order": 1042
+  },
+  "owner_client": "build-server",
+  "owner_sub": "...",
+  "url": "https://example.com/a"
+}
+```
+
+The metadata must be a JSON object, at most 16 levels deep and within the
+server's size limit (16 KiB unless the server says otherwise); invalid
+JSON is rejected before anything is created. It applies to every URL in
+the invocation and cannot be changed afterwards. It is stored as plain
+text on the server, so it is not a place for secrets. `lonk list` does not
+print it.
+
+`lonk show` works for your own links, and for any link if you are an
+admin. Logged in as a `lonk-reader` client it works for any link that has
+not expired, and nothing else does. A link you may not see is reported
+exactly like one that does not exist: `no such link: <slug>`, exit `1`.
+
+## Telling the destination which link was used (`--ref`)
+
+```bash
+lonk --ref https://example.com/a?x=1
+```
+
+makes the short link redirect to `https://example.com/a?x=1&lonk=<slug>`,
+so the destination's server can tell which link a visitor used (and, with
+a reader credential, look up its metadata). `--ref=via` names the
+parameter `via` instead of the server's default. `--no-ref` makes a plain
+link despite a [profile default](#setup).
+
+If the URL already has a parameter with that name the server refuses the
+link; pick another name. The parameter is visible to the visitor and can
+be edited or removed by them, so a destination should treat it as a hint:
+see [the API reference](server.md#telling-the-destination-which-link-was-used).
 
 ## Custom response headers (`-H`)
 

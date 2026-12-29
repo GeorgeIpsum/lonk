@@ -20,6 +20,8 @@ use url::Url;
 
 pub const ROLE_USER: &str = "lonk-user";
 pub const ROLE_ADMIN: &str = "lonk-admin";
+/// May look up any live link by slug, metadata included, and nothing else.
+pub const ROLE_READER: &str = "lonk-reader";
 pub const METADATA_PATH: &str = "/.well-known/oauth-protected-resource";
 
 const TOKEN_ALGS: [Algorithm; 4] = [
@@ -159,6 +161,17 @@ pub struct Principal {
 impl Principal {
   pub fn is_admin(&self) -> bool {
     self.roles.iter().any(|r| r == ROLE_ADMIN)
+  }
+
+  /// Holds the read-only role (possibly alongside others).
+  pub fn is_reader(&self) -> bool {
+    self.roles.iter().any(|r| r == ROLE_READER)
+  }
+
+  /// May create links and manage its own: `lonk-user` or `lonk-admin`.
+  /// `lonk-reader` alone does not count.
+  pub fn can_manage(&self) -> bool {
+    self.roles.iter().any(|r| r == ROLE_USER || r == ROLE_ADMIN)
   }
 }
 
@@ -385,7 +398,12 @@ pub fn verify(parts: &RequestParts, state: &AuthState) -> Result<Principal, Auth
     .or_else(|| text("client_id"))
     .unwrap_or_else(|| sub.clone());
   let roles = roles_at(&claims, &cfg.roles_claim);
-  if !roles.iter().any(|r| r == ROLE_USER || r == ROLE_ADMIN) {
+  // Any lonk role identifies a caller. What each role may do is decided by
+  // the guards below: `Access` refuses a reader, `ReadAccess` admits one.
+  if !roles
+    .iter()
+    .any(|r| r == ROLE_USER || r == ROLE_ADMIN || r == ROLE_READER)
+  {
     return Err(AuthError::new(Forbidden, "this identity has no lonk role"));
   }
   Ok(Principal {
@@ -413,45 +431,81 @@ pub enum Access {
   Principal(Principal),
 }
 
+/// Request guard for the one read-only route: like `Access`, but a caller
+/// whose only role is `lonk-reader` is admitted too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadAccess(pub Access);
+
+fn outcome<T>(result: Result<T, AuthError>) -> Outcome<T, AuthError> {
+  match result {
+    Ok(value) => Outcome::Success(value),
+    Err(e) => {
+      let status = Status::from_code(e.status()).unwrap_or(Status::InternalServerError);
+      Outcome::Error((status, e))
+    }
+  }
+}
+
+/// What `Access` adds on top of authentication: a role that may create and
+/// manage links. Every route but the lookup goes through this.
+pub fn require_manage(access: Access) -> Result<Access, AuthError> {
+  match &access {
+    Access::Principal(p) if !p.can_manage() => Err(AuthError::new(
+      ErrorKind::Forbidden,
+      "the lonk-reader role can only look links up",
+    )),
+    _ => Ok(access),
+  }
+}
+
 #[rocket::async_trait]
 impl<'r> FromRequest<'r> for Access {
   type Error = AuthError;
 
   async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
-    let fail = |e: AuthError| {
-      let status = Status::from_code(e.status()).unwrap_or(Status::InternalServerError);
-      Outcome::Error((status, e))
-    };
-    let Some(auth) = req.rocket().state::<Auth>() else {
-      return fail(AuthError::new(
-        ErrorKind::Internal,
-        "auth state is not configured",
-      ));
-    };
-    let Some(state) = auth.0.clone() else {
-      return Outcome::Success(Access::Open);
-    };
-    let parts = RequestParts {
-      method: req.method().as_str().to_string(),
-      path: req.uri().path().as_str().to_string(),
-      authorization: req.headers().get_one("Authorization").map(str::to_string),
-      dpop: req.headers().get("DPoP").map(str::to_string).collect(),
-      // Only ever read from the header the operator named: anything else a
-      // client sends is just a header.
-      client_cert: state.cfg.mtls_cert_header.as_deref().and_then(|name| {
-        let mut values = req.headers().get(name);
-        match (values.next(), values.next()) {
-          (Some(one), None) => cert::from_header(one),
-          _ => None,
-        }
-      }),
-    };
-    // A key-set refetch does blocking network I/O; keep it off the async workers.
-    match rocket::tokio::task::spawn_blocking(move || verify(&parts, &state)).await {
-      Ok(Ok(principal)) => Outcome::Success(Access::Principal(principal)),
-      Ok(Err(e)) => fail(e),
-      Err(_) => fail(AuthError::new(ErrorKind::Internal, "auth check failed")),
-    }
+    outcome(authenticate(req).await.and_then(require_manage))
+  }
+}
+
+#[rocket::async_trait]
+impl<'r> FromRequest<'r> for ReadAccess {
+  type Error = AuthError;
+
+  async fn from_request(req: &'r Request<'_>) -> Outcome<Self, Self::Error> {
+    outcome(authenticate(req).await.map(ReadAccess))
+  }
+}
+
+async fn authenticate(req: &Request<'_>) -> Result<Access, AuthError> {
+  let Some(auth) = req.rocket().state::<Auth>() else {
+    return Err(AuthError::new(
+      ErrorKind::Internal,
+      "auth state is not configured",
+    ));
+  };
+  let Some(state) = auth.0.clone() else {
+    return Ok(Access::Open);
+  };
+  let parts = RequestParts {
+    method: req.method().as_str().to_string(),
+    path: req.uri().path().as_str().to_string(),
+    authorization: req.headers().get_one("Authorization").map(str::to_string),
+    dpop: req.headers().get("DPoP").map(str::to_string).collect(),
+    // Only ever read from the header the operator named: anything else a
+    // client sends is just a header.
+    client_cert: state.cfg.mtls_cert_header.as_deref().and_then(|name| {
+      let mut values = req.headers().get(name);
+      match (values.next(), values.next()) {
+        (Some(one), None) => cert::from_header(one),
+        _ => None,
+      }
+    }),
+  };
+  // A key-set refetch does blocking network I/O; keep it off the async workers.
+  match rocket::tokio::task::spawn_blocking(move || verify(&parts, &state)).await {
+    Ok(Ok(principal)) => Ok(Access::Principal(principal)),
+    Ok(Err(e)) => Err(e),
+    Err(_) => Err(AuthError::new(ErrorKind::Internal, "auth check failed")),
   }
 }
 
@@ -810,6 +864,25 @@ mod tests {
     let e = verify(&req, &f.state).unwrap_err();
     assert_eq!(e.kind, ErrorKind::InvalidProof);
     assert!(e.description.contains("already been used"));
+  }
+
+  #[test]
+  fn a_reader_is_identified_but_may_not_manage() {
+    let f = fixture();
+    let mut c = f.claims();
+    c["roles"] = json!([ROLE_READER]);
+    let reader = f.check(&c).unwrap();
+    assert!(reader.is_reader() && !reader.can_manage() && !reader.is_admin());
+    let e = require_manage(Access::Principal(reader)).unwrap_err();
+    assert_eq!((e.kind, e.status()), (ErrorKind::Forbidden, 403));
+
+    c["roles"] = json!([ROLE_READER, ROLE_USER]);
+    let both = f.check(&c).unwrap();
+    assert!(both.is_reader() && both.can_manage());
+    assert!(require_manage(Access::Principal(both)).is_ok());
+    let user = f.check(&f.claims()).unwrap();
+    assert!(!user.is_reader() && user.can_manage());
+    assert_eq!(require_manage(Access::Open), Ok(Access::Open));
   }
 
   #[test]

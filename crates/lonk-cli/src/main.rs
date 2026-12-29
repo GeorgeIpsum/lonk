@@ -5,6 +5,7 @@ mod net;
 
 use args::{Cli, Cmd};
 use clap::Parser;
+use lonk_core::metadata::RefSetting;
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 1;
@@ -31,15 +32,19 @@ fn run(cli: Cli) -> i32 {
       base_url,
       cacert,
       expires,
+      ref_param,
+      no_ref,
     }) => {
       let profile = cli.profile.as_deref().unwrap_or("default");
       run_setup(
         base_url.clone(),
         cacert.as_deref(),
         expires.as_deref(),
+        (ref_param.as_deref(), *no_ref),
         profile,
       )
     }
+    Some(Cmd::Show { target }) => run_show(target, cli.profile.as_deref()),
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
     Some(Cmd::Keygen { force }) => run_keygen(profile_name(&cli), *force),
     Some(Cmd::Login {
@@ -138,12 +143,46 @@ fn parse_expires(raw: &str) -> Result<Option<u64>, String> {
   lonk_core::expiry::parse_duration(raw).map(Some)
 }
 
+/// `--ref[=NAME]` / `--no-ref` as given: `Ok(None)` if neither was.
+fn parse_ref(name: Option<&str>, off: bool) -> Result<Option<RefSetting>, String> {
+  match (name, off) {
+    (_, true) => Ok(Some(RefSetting::On(false))),
+    (Some(""), _) => Ok(Some(RefSetting::On(true))),
+    (Some(name), _) => {
+      lonk_core::metadata::validate_ref_param(name)?;
+      Ok(Some(RefSetting::Name(name.to_string())))
+    }
+    (None, false) => Ok(None),
+  }
+}
+
+/// `--metadata` as given, inline or `@file`, checked as far as it can be
+/// without the server. Errors never quote the metadata itself.
+fn parse_metadata(raw: &str) -> Result<serde_json::Value, String> {
+  let text = match raw.strip_prefix('@') {
+    Some(file) => std::fs::read_to_string(file).map_err(|e| format!("cannot read {file}: {e}"))?,
+    None => raw.to_string(),
+  };
+  let value: serde_json::Value =
+    serde_json::from_str(&text).map_err(|e| format!("--metadata is not valid JSON: {e}"))?;
+  lonk_core::metadata::validate_metadata(&value, lonk_core::metadata::MAX_METADATA_BYTES_CEILING)?;
+  Ok(value)
+}
+
 fn run_setup(
   base_url: Option<String>,
   cacert: Option<&str>,
   expires: Option<&str>,
+  ref_flags: (Option<&str>, bool),
   profile: &str,
 ) -> i32 {
+  let ref_default = match parse_ref(ref_flags.0, ref_flags.1) {
+    Ok(choice) => choice,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
   let path = config::config_path();
   let mut cfg = match config::Config::load(&path) {
     Ok(c) => c,
@@ -154,7 +193,7 @@ fn run_setup(
   };
   // Changing an option of an existing profile needs no URL.
   let existing = cfg.base_url(profile).map(str::to_string);
-  let keep = existing.filter(|_| cacert.is_some() || expires.is_some());
+  let keep = existing.filter(|_| cacert.is_some() || expires.is_some() || ref_default.is_some());
   let raw = match base_url.or(keep).or_else(prompt_base_url) {
     Some(url) => url,
     None => {
@@ -194,16 +233,25 @@ fn run_setup(
   };
 
   // Pointing a profile at a different server ends its login there. The
-  // default expiry is the user's preference, not the server's: it stays.
+  // default expiry and ref are the user's preferences, not the server's:
+  // they stay.
   let same_server = cfg.base_url(profile) == Some(base.as_str());
   if !same_server {
     let mut fresh = config::Profile::new(base.clone());
     fresh.expires = cfg.profiles.get(profile).and_then(|p| p.expires.clone());
+    fresh.ref_param = cfg.profiles.get(profile).and_then(|p| p.ref_param.clone());
     cfg.profiles.insert(profile.to_string(), fresh);
     auth::forget_token(profile);
   }
   let mut default_expiry = None;
+  let mut default_ref = None;
   if let Some(entry) = cfg.profiles.get_mut(profile) {
+    match ref_default {
+      Some(RefSetting::On(false)) => entry.ref_param = None,
+      Some(choice) => entry.ref_param = Some(choice),
+      None => {}
+    }
+    default_ref = entry.ref_param.clone();
     if let Some(cacert) = cacert {
       entry.ca_cert = Some(cacert);
     }
@@ -219,6 +267,15 @@ fn run_setup(
   eprintln!("profile '{profile}' -> {base} saved to {}", path.display());
   if let Some(after) = default_expiry {
     eprintln!("new links expire after {after} unless --expires says otherwise");
+  }
+  match default_ref {
+    Some(RefSetting::Name(name)) => {
+      eprintln!("new links add ?{name}=<slug> to their destination unless --no-ref is given")
+    }
+    Some(RefSetting::On(true)) => {
+      eprintln!("new links add their slug to their destination unless --no-ref is given")
+    }
+    _ => {}
   }
   EXIT_OK
 }
@@ -277,6 +334,23 @@ fn run_shorten(cli: &Cli) -> i32 {
     None => None,
   };
 
+  // 3b. metadata and the ref parameter, likewise
+  let metadata = match cli.metadata.as_deref().map(parse_metadata) {
+    Some(Ok(value)) => Some(value),
+    Some(Err(e)) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+    None => None,
+  };
+  let asked_ref = match parse_ref(cli.ref_param.as_deref(), cli.no_ref) {
+    Ok(choice) => choice,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+
   // 4. resolve the server (and login, if any) from the profile
   let target = match resolve_target(cli.profile.as_deref()) {
     Ok(t) => t,
@@ -295,9 +369,27 @@ fn run_shorten(cli: &Cli) -> i32 {
     },
   };
 
+  // 5b. likewise for ref; "off" is simply not asking the server for it
+  let ref_param = match asked_ref {
+    Some(choice) => Some(choice),
+    None => match profile_ref(cli.profile.as_deref().unwrap_or("default")) {
+      Ok(choice) => choice,
+      Err(e) => {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
+    },
+  }
+  .filter(|choice| *choice != RefSetting::On(false));
+  let extras = LinkExtras {
+    expires_in,
+    metadata,
+    ref_param,
+  };
+
   // 6. shorten in input order, fail fast
   for (i, url) in cli.urls.iter().enumerate() {
-    match shorten_one(&target, url, &headers, expires_in) {
+    match shorten_one(&target, url, &headers, &extras) {
       Ok(short) => {
         if i > 0 && cli.qr {
           println!();
@@ -537,17 +629,40 @@ fn profile_expiry(profile: &str) -> Result<Option<u64>, String> {
   }
 }
 
+/// The profile's default for the ref parameter; `None` if it has none.
+fn profile_ref(profile: &str) -> Result<Option<RefSetting>, String> {
+  let cfg = config::Config::load(&config::config_path())?;
+  match cfg.profiles.get(profile).and_then(|p| p.ref_param.clone()) {
+    Some(RefSetting::Name(name)) => {
+      lonk_core::metadata::validate_ref_param(&name)
+        .map_err(|e| format!("profile '{profile}' has a bad default ref: {e}"))?;
+      Ok(Some(RefSetting::Name(name)))
+    }
+    other => Ok(other),
+  }
+}
+
+/// The optional parts of the links one invocation creates.
+struct LinkExtras {
+  expires_in: Option<u64>,
+  metadata: Option<serde_json::Value>,
+  ref_param: Option<RefSetting>,
+}
+
 /// POST one url; Ok(full short url), Err((exit code, message)).
 fn shorten_one(
   target: &Target,
   url: &str,
   headers: &[(String, String)],
-  expires_in: Option<u64>,
+  extras: &LinkExtras,
 ) -> Result<String, (i32, String)> {
+  let expires_in = extras.expires_in;
   let body = serde_json::to_value(lonk_core::types::CreateLinkReq {
     url: url.to_string(),
     headers: headers.to_vec(),
     expires_in,
+    metadata: extras.metadata.clone(),
+    ref_param: extras.ref_param.clone(),
   })
   .map_err(|e| (EXIT_USAGE, e.to_string()))?;
   let resp =
@@ -564,7 +679,60 @@ fn shorten_one(
       format!("the server does not support link expiry; {short} was created and will not expire"),
     ));
   }
+  // Likewise for the other two: an older server drops what it does not know.
+  if extras.metadata.is_some() && body.metadata.is_none() {
+    return Err((
+      EXIT_NETWORK,
+      format!("the server does not support link metadata; {short} was created without it"),
+    ));
+  }
+  if extras.ref_param.is_some() && body.ref_param.is_none() {
+    return Err((
+      EXIT_NETWORK,
+      format!("the server does not support --ref; {short} was created without it"),
+    ));
+  }
   Ok(short)
+}
+
+fn run_show(target: &str, profile: Option<&str>) -> i32 {
+  let slug = match extract_slug(target) {
+    Ok(slug) => slug,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  let target = match resolve_target(profile) {
+    Ok(t) => t,
+    Err(code) => return code,
+  };
+  match call(&target, "GET", &format!("/api/links/{slug}"), None) {
+    Ok(resp) => {
+      // Re-serialised, so control characters in metadata stay escaped.
+      let printed = resp
+        .into_json::<serde_json::Value>()
+        .and_then(|body| Ok(serde_json::to_string_pretty(&body)?));
+      match printed {
+        Ok(json) => {
+          println!("{json}");
+          EXIT_OK
+        }
+        Err(e) => {
+          eprintln!("bad response: {e}");
+          EXIT_NETWORK
+        }
+      }
+    }
+    Err(CallError::Status(404, _)) => {
+      eprintln!("no such link: {slug}");
+      EXIT_USAGE
+    }
+    Err(e) => {
+      eprintln!("{}", e.message());
+      EXIT_NETWORK
+    }
+  }
 }
 
 fn run_keygen(profile: &str, force: bool) -> i32 {

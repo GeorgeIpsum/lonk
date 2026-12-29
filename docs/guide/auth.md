@@ -81,6 +81,7 @@ From `deploy/compose/` on the host running the stack:
 ```bash
 ./add-user.sh alice              # role: lonk-user
 ./add-user.sh root-ops --admin   # role: lonk-admin
+./add-user.sh support --reader   # role: lonk-reader
 ```
 
 The script prints a temporary password. On first sign-in Keycloak has the
@@ -91,7 +92,8 @@ person replace it and fill in their name and email.
   the person's own links with a delete button next to each. The page signs
   its requests with a key the browser holds but script cannot export, so a
   token lifted from the page is useless elsewhere. The session lasts for
-  the browser tab.
+  the browser tab. What the page shows after that depends on the person's
+  role; see [What each role sees in the web UI](#what-each-role-sees-in-the-web-ui).
 - **CLI.** `lonk login` prints a Keycloak page and a short code; the person
   confirms it in any browser, on any device. See
   [The `lonk` CLI](cli.md#logging-in).
@@ -132,7 +134,15 @@ client, identified by a key pair it generates itself.
    ```bash
    ./add-machine.sh build-server machine.pub.jwk          # role: lonk-user
    ./add-machine.sh ops-console ops.pub.jwk --admin       # role: lonk-admin
+   ./add-machine.sh shop-backend shop.pub.jwk --reader    # role: lonk-reader
    ```
+
+   `--reader` is for a service that only consumes links: it can look up
+   any live link by slug, [metadata](server.md#metadata) included, and
+   cannot create, list, probe or delete. Add `--user` as well for a
+   machine that also creates links of its own. A stack set up before
+   this role existed gets it added to its realm the first time
+   `--reader` is used.
 
    The script refuses a file that contains a private key.
 
@@ -282,10 +292,37 @@ for that request.
 `lonkd` reads role names from the token's `roles` claim:
 
 - **`lonk-user`** may create links, and list, probe and delete *their own*.
-- **`lonk-admin`** may also list, probe and delete anyone's.
+- **`lonk-admin`** may also list, probe and delete anyone's, and read
+  anyone's metadata.
+- **`lonk-reader`** may look up any link that has not expired by its slug
+  (`GET /api/links/ID`), metadata included, and nothing else: every other
+  route answers `403`. It cannot list, so it has to be told the slug. The
+  roles do not include one another; a client that needs to create links
+  and read other clients' holds both `lonk-user` and `lonk-reader`.
 
-A token with neither role is refused with `403`, so sharing the Keycloak
+A token with none of these roles is refused with `403`, so sharing the Keycloak
 realm with other applications does not hand their users link creation.
+
+### What each role sees in the web UI
+
+| Role | The page shows |
+| --- | --- |
+| `lonk-user` | The form for creating links, and **Your links** with a delete button on each. |
+| `lonk-admin` | The same, plus: a **Details** button on each link that shows it in full, **including its metadata**; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
+| `lonk-reader` only | **Look up a link** and nothing else: no form and no list. A lookup shows the destination, dates, creator and `ref` parameter of any link that has not expired, and **not** its metadata. |
+
+The page asks the server who is signed in (`GET /api/whoami`, which
+returns the caller's `sub`, `client` and lonk `roles`) and arranges itself
+accordingly. That is presentation only: every request is still checked by
+the server, so editing the page gains nothing.
+
+Hiding metadata from the read-only view is likewise a choice made in the
+page. The `lonk-reader` role itself can read metadata through the API,
+which is what a consuming service needs; a person with that role could
+read it with `lonk show` or their own request.
+
+The web UI cannot set metadata or `ref` on a link; use the CLI or the API
+for that.
 
 The owner of a link is the token's `sub`: a person's Keycloak user id, or
 for a machine the id of its service account. A person owns the same links
@@ -297,12 +334,15 @@ GET    /api/links                    the caller's links, newest first
 GET    /api/links?limit=50&before=ID next page: links older than ID (limit 1–500, default 100)
 GET    /api/links?owner=SUB          admin: one owner's links
 GET    /api/links?all=true           admin: every link, unowned ones included
+GET    /api/whoami                   the caller's sub, client and lonk roles; any role
+GET    /api/links/ID                 one link with its metadata; owner, admin or reader
 DELETE /api/links/ID                 204; owner or admin
 ```
 
 Each row is `{id, url, created_at, headers, owner_sub, owner_client}`.
-Asking about someone else's link (`/status` or `DELETE`) returns the same
-`404` as a link that does not exist.
+Asking about someone else's link (`/status`, `GET /api/links/ID` without
+the reader role, or `DELETE`) returns the same `404` as a link that does
+not exist.
 
 **Links from before auth was on** have no owner. They keep redirecting.
 They do not show up in anyone's own list, and only an admin can probe or
@@ -357,7 +397,7 @@ provider whose access tokens are JWTs that:
 - contain your `LONK_OIDC_AUDIENCE` in `aud`;
 - are DPoP-bound (carry `cnf.jkt`) or certificate-bound (carry
   `cnf["x5t#S256"]`);
-- list `lonk-user` or `lonk-admin` in the roles claim.
+- list `lonk-user`, `lonk-admin` or `lonk-reader` in the roles claim.
 
 In Keycloak that is two protocol mappers per client (an audience mapper and
 a realm-role mapper, both visible in `lonk-realm.json`), "Require DPoP
