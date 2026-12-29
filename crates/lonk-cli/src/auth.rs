@@ -6,8 +6,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
-use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -34,7 +34,7 @@ fn now() -> u64 {
 
 fn unique_id() -> String {
   let mut bytes = [0u8; 16];
-  OsRng.fill_bytes(&mut bytes);
+  getrandom::fill(&mut bytes).expect("the system has a source of randomness");
   b64url(&bytes)
 }
 
@@ -107,7 +107,7 @@ pub struct Key(SigningKey);
 
 impl Key {
   pub fn generate() -> Self {
-    Key(SigningKey::random(&mut OsRng))
+    Key(SigningKey::generate())
   }
 
   /// `Ok(None)` when the profile has no key yet.
@@ -135,7 +135,7 @@ impl Key {
 
   /// The four members RFC 7638 thumbprints are computed over.
   fn jwk_core(&self) -> Value {
-    let point = self.0.verifying_key().to_encoded_point(false);
+    let point = self.0.verifying_key().to_sec1_point(false);
     json!({
       "kty": "EC", "crv": "P-256",
       "x": b64url(point.x().expect("uncompressed point has x")),
