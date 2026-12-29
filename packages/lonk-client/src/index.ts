@@ -46,6 +46,17 @@ export interface CreateLinkRequest {
   max_total_pointers?: number | null;
 }
 
+/**
+ * What became of one link of `createLinks`: the created link, or the status
+ * and message `createLink` would have rejected with.
+ */
+export type BulkResult = LinkResponse | { status: number; error: string };
+
+/** Whether a `createLinks` result is a created link. */
+export function wasCreated(result: BulkResult): result is LinkResponse {
+  return 'id' in result;
+}
+
 export interface CreatePointerRequest {
   /** Seconds from now until the pointer stops working. Omit for one that never expires. */
   expires_in?: number;
@@ -256,6 +267,13 @@ export class LonkError extends Error {
 
 export interface LonkClient {
   createLink(req: CreateLinkRequest): Promise<LinkResponse>;
+  /**
+   * Create several links in one request (the server's limit is 100 unless
+   * it says otherwise; more rejects with status 413). Each is created or
+   * refused by itself; the results are in the order given. Resolves even
+   * if every link was refused: check each with `wasCreated`.
+   */
+  createLinks(reqs: CreateLinkRequest[]): Promise<BulkResult[]>;
   validateUrl(url: string): Promise<ValidResponse>;
   linkStatus(id: string): Promise<StatusResponse>;
   /** The caller's own links, newest first. Only on a server with auth on. */
@@ -347,6 +365,8 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
 
   return {
     createLink: (req) => authed<LinkResponse>('POST', `${base}/api/links`, req),
+    createLinks: (reqs) =>
+      authed<BulkResult[]>('POST', `${base}/api/links/bulk`, { links: reqs }),
     validateUrl: (url) =>
       request<ValidResponse>(`${base}/api/valid`, {
         method: 'POST',

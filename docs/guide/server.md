@@ -31,6 +31,7 @@ single SQLite file.
 | `LONK_MAX_LINKS_PER_OWNER` | The most unexpired links one owner may have (see [Quotas and rate limits](#quotas-and-rate-limits)). | unset (no limit) |
 | `LONK_CREATE_RATE` | How fast one owner may create links: `N/sec`, `N/min`, `N/hour` or `N/day`, e.g. `30/min`. | unset (no limit) |
 | `LONK_PURGE_EXPIRED_AFTER` | Delete links this long after they expire, e.g. `30d` (see [Cleaning up expired links](#cleaning-up-expired-links)). | unset (keep them) |
+| `LONK_BULK_MAX` | The most links one [`POST /api/links/bulk`](#post-apilinksbulk) request may carry. From `1` to `1000`. | `100` |
 | `LONK_WEBHOOK_URL` | Where to `POST` an event for each change to a link (see [Webhooks](#webhooks)). | unset (no webhook) |
 | `LONK_WEBHOOK_SECRET` | The shared secret that signs each event. At least 16 characters; required with `LONK_WEBHOOK_URL`. | unset |
 | `LONK_WEBHOOK_METADATA` | `true` to include each link's [metadata](#metadata) in its events. | `false` |
@@ -52,6 +53,7 @@ entirely.
 | Endpoint            | Description                                               |
 | ------------------- | --------------------------------------------------------- |
 | `POST /api/links`   | Create a short link, optionally with custom response headers and an expiry. |
+| `POST /api/links/bulk` | Create several links in one request.                    |
 | `POST /api/valid`   | Validate a URL locally, no link is created.                |
 | `GET /<id>`          | `303` redirect to the original URL, carrying the link's custom response headers. |
 | `GET /<id>/qr`       | SVG QR code that encodes the short link's URL.              |
@@ -308,6 +310,42 @@ or an invalid URL:
 ```json
 {"error":"invalid url: relative URL without a base"}
 ```
+
+### `POST /api/links/bulk`
+
+Several links in one request. The body is `{"links": [...]}`, where each
+member is exactly what [`POST /api/links`](#post-apilinks) takes:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/api/links/bulk \
+  -H 'Content-Type: application/json' \
+  -d '{"links":[{"url":"https://example.com/a"},{"url":"not a url"},{"url":"https://example.com/c","expires_in":3600}]}'
+```
+
+```json
+[
+  {"id":"QnbppZy","url":"https://example.com/a","short_url":"/QnbppZy","qr_url":"/QnbppZy/qr","headers":[]},
+  {"status":400,"error":"invalid url: relative URL without a base"},
+  {"id":"tm5kE5M","url":"https://example.com/c","short_url":"/tm5kE5M","qr_url":"/tm5kE5M/qr","headers":[],"expires_at":"2026-11-05 10:31:10"}
+]
+```
+
+- **Each link stands alone.** A link is created or refused exactly as it
+  would be by itself, and one refusal does not stop the rest. The request
+  is not a transaction: the links that succeeded exist.
+- **The answer** is `200` with one result per link, in the order sent:
+  the created link, or `{"status", "error"}` with what `POST /api/links`
+  would have answered. It is `200` even if every link was refused, so
+  check each result. A result has an `id` only if the link was created.
+- **Limits.** At most [`LONK_BULK_MAX`](#environment-variables) links
+  (100 by default); more is `413` and nothing is created. The whole body
+  must also fit in 1 MiB, which matters with large
+  [metadata](#metadata). With [quotas or a rate limit](#quotas-and-rate-limits)
+  set, each link counts as one, so the tail of a large request can be
+  refused with `409` or `429`.
+- **Auth** is the same as for `POST /api/links`: open with auth off, a
+  token with `lonk-user` or `lonk-admin` with it on. Each link created is
+  one [audit](#get-apiaudit) entry and one [webhook](#webhooks) event.
 
 ### `POST /api/valid`
 

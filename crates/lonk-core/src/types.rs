@@ -77,6 +77,23 @@ pub struct CreateLinkReq {
   pub max_total_pointers: Option<PointerLimit>,
 }
 
+/// Body of `POST /api/links/bulk`.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct BulkCreateReq {
+  pub links: Vec<CreateLinkReq>,
+}
+
+/// What became of one link of a bulk request.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+pub enum BulkResult {
+  /// Created: the same object `POST /api/links` returns.
+  Made(Box<LinkResp>),
+  /// Not created: the status and message `POST /api/links` would have
+  /// answered with.
+  Refused { status: u16, error: String },
+}
+
 /// Body of `POST /api/links/<id>/pointers`.
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq)]
 pub struct CreatePointerReq {

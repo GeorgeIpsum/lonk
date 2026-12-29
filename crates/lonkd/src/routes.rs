@@ -13,8 +13,8 @@ use crate::rate::Limiter;
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
 use lonk_core::types::{
-  AuditEntry, CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp, LinkSummary, PointerLimit,
-  StatusResp, ValidResp, Whoami,
+  AuditEntry, BulkCreateReq, BulkResult, CreateLinkReq, CreatePointerReq, LinkDetail, LinkResp,
+  LinkSummary, PointerLimit, StatusResp, ValidResp, Whoami,
 };
 use lonkd_auth::{Access, Auth, AuthError, ReadAccess};
 
@@ -109,15 +109,66 @@ pub fn create_link(
   body: Json<CreateLinkReq>,
 ) -> Result<status::Created<Json<LinkResp>>, ApiError> {
   let access = admit(gate, auth)?;
-  let owner = match &access {
+  let resp = create_one(db, settings, limiter, &access, body.into_inner())?;
+  Ok(status::Created::new(resp.short_url.clone()).body(Json(resp)))
+}
+
+/// Several links in one request: `{"links": [<as for POST /api/links>, …]}`.
+/// Each is created or refused by itself, exactly as it would be alone, and
+/// the answer lists what became of each, in order. It is `200` even if
+/// some, or all, were refused.
+#[rocket::post("/api/links/bulk", data = "<body>")]
+pub fn create_links(
+  db: &State<Db>,
+  auth: &State<Auth>,
+  settings: &State<Settings>,
+  limiter: &State<Limiter>,
+  gate: Gate,
+  body: Json<BulkCreateReq>,
+) -> Result<Json<Vec<BulkResult>>, ApiError> {
+  let access = admit(gate, auth)?;
+  let links = body.into_inner().links;
+  if links.len() > settings.bulk_max {
+    return Err(api_error(
+      Status::PayloadTooLarge,
+      &format!(
+        "too many links in one request (max {}; got {})",
+        settings.bulk_max,
+        links.len()
+      ),
+    ));
+  }
+  let results = links
+    .into_iter()
+    .map(
+      |link| match create_one(db, settings, limiter, &access, link) {
+        Ok(made) => BulkResult::Made(Box::new(made)),
+        Err(e) => BulkResult::Refused {
+          status: e.status.code,
+          error: e.error,
+        },
+      },
+    )
+    .collect();
+  Ok(Json(results))
+}
+
+/// Create one link for `access`, or say why not.
+fn create_one(
+  db: &Db,
+  settings: &Settings,
+  limiter: &Limiter,
+  access: &Access,
+  body: CreateLinkReq,
+) -> Result<LinkResp, ApiError> {
+  let owner = match access {
     Access::Open => None,
     Access::Principal(p) => Some(Owner {
       sub: &p.sub,
       client: &p.client_id,
     }),
   };
-  let body = body.into_inner();
-  let admin = match &access {
+  let admin = match access {
     Access::Open => None,
     Access::Principal(p) => Some(p.is_admin()),
   };
@@ -148,7 +199,7 @@ pub fn create_link(
   };
   let metadata_json = match &body.metadata {
     // With auth off there is nobody who could be allowed to read it back.
-    Some(_) if access == Access::Open => {
+    Some(_) if *access == Access::Open => {
       return Err(api_error(
         Status::BadRequest,
         "metadata needs authentication to be on",
@@ -218,7 +269,7 @@ pub fn create_link(
       return Err(over_quota(quota.unwrap_or(0)));
     }
     if made == Created::Made {
-      let resp = LinkResp {
+      return Ok(LinkResp {
         metadata: metadata_json
           .as_deref()
           .and_then(|json| serde_json::from_str(json).ok()),
@@ -233,8 +284,7 @@ pub fn create_link(
         url: parsed.into(),
         headers: body.headers.clone(),
         id,
-      };
-      return Ok(status::Created::new(resp.short_url.clone()).body(Json(resp)));
+      });
     }
   }
   if body.slug.is_some() {

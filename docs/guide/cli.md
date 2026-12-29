@@ -154,6 +154,33 @@ fails partway through (e.g. the server rejects the third of five URLs)
 stops there — the short links already printed for the first two were
 already created.
 
+### Many at once (`--batch`)
+
+```bash
+lonk --batch urls.txt
+lonk --batch urls.txt --expires 30d      # options apply to every link
+grep -v internal all-urls.txt | lonk --batch -
+```
+
+`--batch FILE` shortens every URL in a file, one per line (`-` reads
+standard input; blank lines and lines starting with `#` are skipped). It
+sends them in one request per 100 links and prints one line per link
+made, the URL and its short link separated by a tab:
+
+```
+https://example.com/a	http://127.0.0.1:8000/QnbppZy
+https://example.com/b	http://127.0.0.1:8000/tm5kE5M
+```
+
+Every URL is checked locally first, and nothing is sent if one is
+malformed. After that the run carries on past links the server refuses
+(for example at a [quota](server.md#quotas-and-rate-limits)): each refusal
+is printed to standard error as `<url>: <reason>`, and the exit code is
+non-zero if any link was not made. `--batch` cannot be combined with URLs
+on the command line, `--slug`, `--qr` or `--qr-svg`. Against a server too
+old for [bulk creation](server.md#post-apilinksbulk) it falls back to one
+request per link.
+
 ### Choosing the slug (`--slug`)
 
 ```bash

@@ -20,6 +20,7 @@ const PORT_EXPIRY: u16 = 8925;
 const PORT_METADATA: u16 = 8926;
 const PORT_POINTERS: u16 = 8927;
 const PORT_LIMITS: u16 = 8928;
+const PORT_MORE: u16 = 8929;
 
 struct ServerGuard(Child);
 
@@ -1021,4 +1022,93 @@ fn pointer_limits_from_the_cli() {
   assert!(!config().contains("max_"), "{}", config());
   let err = user.fails(&["setup", "--max-live-pointers", "lots"], 1);
   assert!(err.contains("none or server"), "{err}");
+}
+
+#[test]
+fn slugs_disabling_the_audit_log_and_batches_from_the_cli() {
+  let issuer = start_issuer();
+  let tmp = tempfile::tempdir().unwrap();
+  let _server = start_lonkd(tmp.path(), PORT_MORE, Some(&issuer.url));
+  let base = base(PORT_MORE);
+  let login = |client: &str| {
+    let cli = Cli::new();
+    cli.ok(&["setup", &base]);
+    cli.ok(&["keygen"]);
+    cli.ok(&["login", "--client-id", client]);
+    cli
+  };
+  let (user, ops) = (login("build-server"), login("ops"));
+
+  // Choosing a slug is an admin's by default.
+  let err = user.fails(&["--slug", "spring", "https://example.com/s"], 1);
+  assert!(err.contains("lonk-admin"), "{err}");
+  let named = ops.ok(&["--slug", "spring", "https://example.com/s"]);
+  assert_eq!(named.trim(), format!("{base}/spring"));
+  let err = ops.fails(&["--slug", "spring", "https://example.com/s"], 1);
+  assert!(err.contains("taken"), "{err}");
+
+  // A batch: one request, one line per link, comments and blanks skipped.
+  let file = tmp.path().join("urls.txt");
+  std::fs::write(
+    &file,
+    "# campaign links\nhttps://example.com/a\n\nhttps://example.com/b\n",
+  )
+  .unwrap();
+  let out = user.ok(&["--batch", file.to_str().unwrap(), "--expires", "1h"]);
+  let lines: Vec<(&str, &str)> = out
+    .lines()
+    .map(|line| line.split_once('\t').unwrap())
+    .collect();
+  assert_eq!(lines.len(), 2);
+  assert_eq!(lines[0].0, "https://example.com/a");
+  assert_eq!(lines[1].0, "https://example.com/b");
+  assert!(lines.iter().all(|(_, short)| short.starts_with(&base)));
+  let listed = user.ok(&["list"]);
+  assert_eq!(listed.lines().count(), 2);
+  assert!(
+    !listed.contains("\t-"),
+    "the expiry applies to each: {listed}"
+  );
+  let err = user.fails(
+    &["--batch", file.to_str().unwrap(), "https://example.com/c"],
+    1,
+  );
+  assert!(err.contains("no URLs on the command line"), "{err}");
+
+  // Disabling keeps the link; an admin's disable is the admin's to undo.
+  let link = lines[0].1;
+  assert_eq!(
+    user.ok(&["disable", link]).trim().split(' ').next(),
+    Some("disabled")
+  );
+  assert!(user.ok(&["list"]).contains("(disabled)"));
+  user.ok(&["enable", link]);
+  ops.ok(&["disable", link]);
+  let err = user.fails(&["enable", link], 1);
+  assert!(err.contains("only an admin"), "{err}");
+  ops.ok(&["enable", link]);
+
+  // The audit log is for admins.
+  let err = user.fails(&["audit"], 1);
+  assert!(err.contains("lonk-admin"), "{err}");
+  let slug = link.rsplit('/').next().unwrap();
+  let trail = ops.ok(&["audit", "--link", link]);
+  let actions: Vec<&str> = trail
+    .lines()
+    .map(|line| line.split('\t').nth(1).unwrap())
+    .collect();
+  assert_eq!(
+    actions,
+    vec![
+      "link.enable",
+      "link.disable",
+      "link.enable",
+      "link.disable",
+      "link.create"
+    ]
+  );
+  assert!(trail
+    .lines()
+    .all(|line| line.split('\t').nth(2) == Some(slug)));
+  assert_eq!(ops.ok(&["audit", "--limit", "1"]).lines().count(), 1);
 }

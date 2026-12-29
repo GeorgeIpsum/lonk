@@ -36,6 +36,7 @@ Auth is on when `LONK_OIDC_ISSUER` is set, and off otherwise.
 | Route | Auth off | Auth on |
 | --- | --- | --- |
 | `POST /api/links` | open | needs a token; the link records its owner |
+| `POST /api/links/bulk` | open | needs a token, like `POST /api/links` |
 | `GET /<id>/status` | open | the link's owner, or an admin |
 | `GET /api/links` | 404 | the caller's links |
 | `DELETE /api/links/<id>` | 404 | the link's owner, or an admin |

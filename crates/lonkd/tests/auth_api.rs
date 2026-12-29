@@ -1992,3 +1992,100 @@ fn purging_an_expired_original_leaves_its_pointers_and_their_limits() {
   let reuse = format!(r#"{{"url": "https://example.com/n", "slug": "{original}"}}"#);
   assert_eq!(create_status(&w, &admin(), &reuse).0, Status::Conflict);
 }
+
+fn bulk(w: &World, who: &Caller, body: &str) -> (Status, Value) {
+  let res = w.send(who, Method::Post, "/api/links/bulk", Some(body));
+  (res.status(), res.into_json().unwrap())
+}
+
+#[test]
+fn a_bulk_request_creates_what_it_can_and_reports_each_link_in_order() {
+  let w = world();
+  let body = r#"{"links": [
+    {"url": "https://example.com/1"},
+    {"url": "not a url"},
+    {"url": "https://example.com/3", "expires_in": 3600, "metadata": {"n": 3}},
+    {"url": "https://example.com/4", "slug": "chosen"},
+    {"url": "https://example.com/5", "max_live_pointers": 2}
+  ]}"#;
+  let (status, results) = bulk(&w, &alice(), body);
+  assert_eq!(status, Status::Ok);
+  let results = results.as_array().unwrap();
+  assert_eq!(results.len(), 5);
+  assert_eq!(results[0]["url"], "https://example.com/1");
+  assert_eq!(results[0]["id"].as_str().unwrap().len(), 7);
+  assert_eq!(results[1]["status"], 400);
+  assert!(results[1]["error"]
+    .as_str()
+    .unwrap()
+    .contains("invalid url"));
+  assert!(results[1].get("id").is_none());
+  assert_eq!(results[2]["metadata"]["n"], 3);
+  assert!(results[2]["expires_at"].is_string());
+  // The same refusals as one at a time: a user choosing a slug, a limit
+  // on a link that does not allow pointers.
+  assert_eq!(results[3]["status"], 403);
+  assert_eq!(results[4]["status"], 400);
+
+  // Exactly the two that succeeded exist, owned and recorded as usual.
+  let mine = w.list(&alice(), "/api/links");
+  assert_eq!(mine.len(), 2);
+  assert_eq!(mine[0]["id"], results[2]["id"]);
+  assert_eq!(mine[1]["id"], results[0]["id"]);
+  assert_eq!(audit(&w, &admin(), "?action=link.create").len(), 2);
+  let first = results[0]["id"].as_str().unwrap();
+  assert_eq!(followed(&w, first).0, Status::SeeOther);
+}
+
+#[test]
+fn a_bulk_request_needs_a_token_and_has_a_size_limit() {
+  let w = world_with(lonkd::Settings {
+    bulk_max: 2,
+    ..lonkd::Settings::default()
+  });
+  let three = r#"{"links": [{"url": "https://e.com/1"}, {"url": "https://e.com/2"},
+                             {"url": "https://e.com/3"}]}"#;
+  let (status, refused) = bulk(&w, &alice(), three);
+  assert_eq!(status, Status::PayloadTooLarge);
+  assert!(refused["error"].as_str().unwrap().contains("max 2"));
+  assert!(w.list(&alice(), "/api/links").is_empty());
+
+  let (status, none) = bulk(&w, &alice(), r#"{"links": []}"#);
+  assert_eq!(status, Status::Ok);
+  assert_eq!(none.as_array().unwrap().len(), 0);
+
+  let res = w
+    .client
+    .post("/api/links/bulk")
+    .header(ContentType::JSON)
+    .body(r#"{"links": [{"url": "https://e.com/1"}]}"#)
+    .dispatch();
+  assert_eq!(res.status(), Status::Unauthorized);
+  assert_eq!(bulk(&w, &reader(), r#"{"links": []}"#).0, Status::Forbidden);
+}
+
+#[test]
+fn a_bulk_request_counts_each_link_against_the_quota_and_the_rate() {
+  let quota = world_with(lonkd::Settings {
+    max_links_per_owner: Some(2),
+    ..lonkd::Settings::default()
+  });
+  let three = r#"{"links": [{"url": "https://e.com/1"}, {"url": "https://e.com/2"},
+                             {"url": "https://e.com/3"}]}"#;
+  let (_, results) = bulk(&quota, &alice(), three);
+  assert!(results[0].get("id").is_some() && results[1].get("id").is_some());
+  assert_eq!(results[2]["status"], 409);
+  assert_eq!(quota.list(&alice(), "/api/links").len(), 2);
+
+  let rate = world_with(lonkd::Settings {
+    create_rate: Some(lonkd::rate::Rate {
+      count: 1,
+      per_secs: 3600,
+    }),
+    ..lonkd::Settings::default()
+  });
+  let (_, results) = bulk(&rate, &alice(), three);
+  assert!(results[0].get("id").is_some());
+  assert_eq!(results[1]["status"], 429);
+  assert_eq!(results[2]["status"], 429);
+}

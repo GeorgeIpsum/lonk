@@ -38,7 +38,13 @@ pub struct Settings {
   pub purge_expired_after: Option<u64>,
   /// Where changes to links are sent. `None`: nowhere.
   pub webhook: Option<webhook::Webhook>,
+  /// The most links one bulk request may carry.
+  pub bulk_max: usize,
 }
+
+/// `Settings::bulk_max` unless the operator says otherwise, and its ceiling.
+pub const DEFAULT_BULK_MAX: usize = 100;
+pub const BULK_MAX_CEILING: usize = 1000;
 
 /// Who may choose the slug of a link they create, instead of getting a
 /// generated one.
@@ -77,6 +83,7 @@ impl Default for Settings {
       create_rate: None,
       purge_expired_after: None,
       webhook: None,
+      bulk_max: DEFAULT_BULK_MAX,
     }
   }
 }
@@ -149,6 +156,16 @@ impl Settings {
       );
     }
     let set = |name: &str| get(name).filter(|raw| !raw.trim().is_empty());
+    if let Some(raw) = set("LONK_BULK_MAX") {
+      settings.bulk_max = match raw.trim().parse::<usize>() {
+        Ok(n) if (1..=BULK_MAX_CEILING).contains(&n) => n,
+        _ => {
+          return Err(format!(
+            "LONK_BULK_MAX must be a number from 1 to {BULK_MAX_CEILING} (got {raw:?})"
+          ))
+        }
+      };
+    }
     if let Some(url) = set("LONK_WEBHOOK_URL") {
       let metadata = matches!(
         set("LONK_WEBHOOK_METADATA")
@@ -296,6 +313,7 @@ pub fn rocket_app_with(
       "/",
       rocket::routes![
         routes::create_link,
+        routes::create_links,
         routes::list_links,
         routes::delete_link,
         routes::get_link,
@@ -409,6 +427,10 @@ mod tests {
     assert!(from(&[("LONK_CREATE_RATE", "fast")])
       .unwrap_err()
       .contains("LONK_CREATE_RATE"));
+    assert_eq!(Settings::default().bulk_max, 100);
+    assert_eq!(from(&[("LONK_BULK_MAX", "250")]).unwrap().bulk_max, 250);
+    assert!(from(&[("LONK_BULK_MAX", "0")]).is_err());
+    assert!(from(&[("LONK_BULK_MAX", "1001")]).is_err());
     assert_eq!(Settings::default().webhook, None);
     // Long enough to be accepted; a name, so scanners do not take it for real.
     const SIGNING: &str = "for-tests-only-not-real";
