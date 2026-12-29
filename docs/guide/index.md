@@ -30,10 +30,13 @@ your first short link.
 - [Running the server](server.md) — `lonkd`, environment variables, full
   API reference with request/response examples.
 - [The `lonk` CLI](cli.md) — install, `setup`, shortening URLs, headers,
-  QR codes, `status`, exit codes.
+  QR codes, `status`, logging in, `list`, `rm`, exit codes.
 - [Custom response headers](headers.md) — what they can and can't do,
   use cases, validation rules.
 - [Customizing the UI](customizing.md) — the bundled web UI, hot-reload
   development, and serving your own UI via `LONK_WEB_DIR`.
+- [Authentication](auth.md) — requiring OAuth tokens bound to a client
+  key (DPoP) for link creation, with Keycloak set up alongside; link
+  ownership, roles, revoking a client.
 - [Deployment](deployment.md) — running `lonkd` as a systemd service or
   launchd daemon, logs, exposure caveats, backups.

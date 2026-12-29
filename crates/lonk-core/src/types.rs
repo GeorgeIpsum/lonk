@@ -36,9 +36,41 @@ pub struct StatusResp {
   pub error: Option<String>,
 }
 
+/// One row of `GET /api/links`.
+#[derive(Serialize, Deserialize, Debug, PartialEq)]
+pub struct LinkSummary {
+  pub id: String,
+  pub url: String,
+  /// UTC, `YYYY-MM-DD HH:MM:SS`.
+  pub created_at: String,
+  #[serde(default)]
+  pub headers: Vec<(String, String)>,
+  /// Issuer subject of the creator; absent on links made before auth was on.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub owner_sub: Option<String>,
+  /// OAuth client the creator used.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub owner_client: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn link_summary_omits_absent_owner() {
+    let row = LinkSummary {
+      id: "Ab3dEf9".into(),
+      url: "https://e.com/".into(),
+      created_at: "2026-01-02 03:04:05".into(),
+      headers: vec![],
+      owner_sub: None,
+      owner_client: None,
+    };
+    let json = serde_json::to_string(&row).unwrap();
+    assert!(!json.contains("owner"));
+    assert_eq!(serde_json::from_str::<LinkSummary>(&json).unwrap(), row);
+  }
 
   #[test]
   fn valid_resp_omits_error_key_when_none() {

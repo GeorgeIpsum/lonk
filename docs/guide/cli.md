@@ -36,6 +36,14 @@ The base URL is validated (must parse as `http://`/`https://`, and must
 not carry a query string or fragment) and trimmed of a trailing slash
 before saving.
 
+**Private CA:** if the server's certificate is signed by a CA your system
+doesn't know, name it once and the profile trusts it for the server and for
+its token issuer:
+
+```bash
+lonk setup https://lonk.internal.example --cacert ca.pem
+```
+
 **Interactive first run:** if you shorten a URL (or run `lonk status`)
 before ever running `setup`, and no `default` profile exists, and stdin
 is a terminal, `lonk` prompts once instead of failing — any command that
@@ -161,13 +169,113 @@ dead (<transport error>)
 Unknown slugs print `no such link: [slug]` (the server's `404` translated
 to a CLI message).
 
+## Logging in
+
+A server with [authentication](auth.md) on refuses to create links for
+anonymous callers:
+
+```
+https://example.com/a: this server requires login: run `lonk login` (machines: `lonk keygen`, then `lonk login --client-id <id>`)
+```
+
+**As yourself.** Run `lonk login` and confirm in a browser:
+
+```
+$ lonk login
+To log in, open this page in a browser:
+
+  https://id.example.com/realms/lonk/device?user_code=WDJB-MJHT
+
+and confirm the code WDJB-MJHT
+Waiting for you to finish in the browser...
+profile 'default' logged in to https://s.example.com with a browser login (issuer https://id.example.com/realms/lonk)
+```
+
+The browser can be on another device, so this works over SSH. The login
+lasts until you run `lonk logout`, your account is disabled, or it goes
+unused for longer than the issuer allows (30 days by default on Keycloak).
+When it ends, commands say so and ask you to run `lonk login` again. Links
+you create are yours in the web UI too.
+
+**As a machine.** A script or server logs in as a *machine client*: an
+identity registered with the server's token issuer, proven by a private key
+that never leaves the machine. There is no password or API key to store.
+
+```bash
+lonk keygen > machine.pub.jwk          # once per profile
+# hand machine.pub.jwk to whoever runs the issuer; they register it under a client id
+lonk login --client-id build-server
+lonk https://example.com/a             # now works
+```
+
+- **`lonk keygen`** creates the profile's private key at
+  `<config dir>/keys/<profile>.pem` (readable by you only) and prints the
+  public half as a JWK on stdout. Run again, it prints the same public key
+  rather than replacing it; `--force` makes a new one, which must then be
+  registered again.
+- **`lonk login --client-id <id>`** asks the server which issuer it trusts,
+  fetches a first token to prove the registration works, and records the
+  client id and issuer in the profile. If the issuer refuses, nothing is
+  recorded and the reason is printed.
+- **`lonk logout`** forgets the login, of either kind. The key is kept.
+  It does not end a browser login's session at the issuer; disable the
+  account or end its sessions there if a machine is lost.
+
+After that every command authenticates on its own. Access tokens last a
+few minutes; they are cached in `<config dir>/tokens/` (with a browser
+login's refresh token, readable by you only) and renewed when they run out. Each profile has its own key and login, so `--profile` works
+as before. Pointing a profile at a different server with `lonk setup` ends
+its login.
+
+On the [bundled Compose stack](auth.md#registering-a-machine), registering
+the key is `./add-machine.sh build-server machine.pub.jwk`.
+
+**With a TLS client certificate instead.** Where machines already have
+client certificates, skip `keygen` and log in with the certificate:
+
+```bash
+lonk login --client-id build-server --cert build-server.pem --key build-server.key
+```
+
+The profile records the two file paths (as absolute paths) and presents the
+certificate on every request; the files must stay where they are. See
+[Client certificates](auth.md#client-certificates-mtls) for the server
+side.
+
+## `list` and `rm`
+
+Only on servers with authentication on, where links have owners.
+
+```bash
+lonk list
+lonk rm Ab3dEf9 https://s.example.com/Zz9yXw8
+```
+
+`list` prints the links you created, newest first, one per line and
+tab-separated: short URL, destination, creation time (UTC).
+
+```
+https://s.example.com/Zz9yXw8	https://example.com/second	2026-01-02 03:04:05
+https://s.example.com/Ab3dEf9	https://example.com/first	2026-01-02 03:04:01
+```
+
+- `--limit N` stops after `N` links (default 100).
+- `--all` lists every link on the server and `--owner <sub>` one owner's
+  links; both need the admin role and add a fourth column with the owning
+  client's name (`-` for links created before authentication was on).
+
+`rm` deletes links by slug or short URL and prints `deleted <slug>` for
+each. A link that does not exist, or that belongs to someone else, is
+reported as `no such link: <slug>` and stops the run. Admins can delete
+anyone's links.
+
 ## Exit codes
 
 | Code | Meaning |
 | ---- | ------- |
 | `0`  | Success: a URL was valid, a link was created, or `status` found the destination alive. |
-| `1`  | Usage or validation error: bad arguments, an invalid URL or header, `--valid` found an invalid URL, unknown profile, or `status` found the destination dead/unknown (including an unknown slug). |
-| `2`  | Network or server error: the request couldn't reach the server, or the server returned an unexpected error. |
+| `1`  | Usage or validation error: bad arguments, an invalid URL or header, `--valid` found an invalid URL, unknown profile, `status` found the destination dead/unknown (including an unknown slug), `rm` named a link that isn't yours to delete, `list` asked for more than your role allows, or `login` had no key or no server that wants one. |
+| `2`  | Network or server error: the request couldn't reach the server, the server returned an unexpected error, the server requires a login you don't have, or the issuer refused to issue a token. |
 
 `clap` argument-parsing failures (missing required value, unknown flag)
 also exit `1`, except `--help`/`--version`, which print and exit `0`.

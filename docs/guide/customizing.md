@@ -15,7 +15,11 @@ title: Customizing the UI
 - **`packages/lonk-client`** — a small, dependency-free TypeScript client
   (`createClient()`) that `web/` (and any other TypeScript UI) can call
   instead of hand-rolling `fetch` calls. It's a private npm workspace
-  package, not published to a registry.
+  package, not published to a registry. For a server with
+  [authentication](auth.md) on, pass `createClient(base, { auth })`, where
+  `auth(method, url)` resolves to the request's `Authorization` and `DPoP`
+  headers; `web/src/auth.ts` and `web/src/dpop.ts` are a working sign-in to
+  copy from. `authMetadata()` returns `null` when auth is off.
 
 ## Hot-reload development
 

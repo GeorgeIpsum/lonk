@@ -1,8 +1,41 @@
+use lonk_core::types::LinkSummary;
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Mutex;
 
 pub struct Db(Mutex<Connection>);
+
+/// Who created a link: the issuer's subject id and the OAuth client used.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Owner<'a> {
+  pub sub: &'a str,
+  pub client: &'a str,
+}
+
+/// Which links `Db::list` returns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ListFilter<'a> {
+  Owner(&'a str),
+  /// Every link, including ones with no owner.
+  All,
+}
+
+/// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+  let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+  if version < 1 {
+    // 1: link ownership. Existing rows keep NULL owners.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN owner_sub TEXT;
+       ALTER TABLE links ADD COLUMN owner_client TEXT;
+       CREATE INDEX links_owner_sub ON links(owner_sub);
+       PRAGMA user_version = 1;
+       COMMIT;",
+    )?;
+  }
+  Ok(())
+}
 
 impl Db {
   pub fn open(path: &str) -> rusqlite::Result<Self> {
@@ -16,19 +49,82 @@ impl Db {
        )",
       [],
     )?;
+    migrate(&conn)?;
     Ok(Db(Mutex::new(conn)))
   }
 
   /// Returns Ok(false) if `id` already exists. `headers_json` is a JSON array
-  /// of [name, value] pairs (already validated by the caller).
-  pub fn insert(&self, id: &str, url: &str, headers_json: &str) -> rusqlite::Result<bool> {
+  /// of [name, value] pairs (already validated by the caller). `owner` is
+  /// `None` when auth is off.
+  pub fn insert(
+    &self,
+    id: &str,
+    url: &str,
+    headers_json: &str,
+    owner: Option<Owner<'_>>,
+  ) -> rusqlite::Result<bool> {
     let conn = self.0.lock().unwrap();
     let n = conn.execute(
-      "INSERT OR IGNORE INTO links (id, url, created_at, headers)
-       VALUES (?1, ?2, datetime('now'), ?3)",
-      [id, url, headers_json],
+      "INSERT OR IGNORE INTO links (id, url, created_at, headers, owner_sub, owner_client)
+       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5)",
+      rusqlite::params![
+        id,
+        url,
+        headers_json,
+        owner.map(|o| o.sub),
+        owner.map(|o| o.client)
+      ],
     )?;
     Ok(n == 1)
+  }
+
+  /// A link's destination and its owner's subject id (`None` if unowned).
+  pub fn get_url_owner(&self, id: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    let conn = self.0.lock().unwrap();
+    conn
+      .query_row(
+        "SELECT url, owner_sub FROM links WHERE id = ?1",
+        [id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+      )
+      .optional()
+  }
+
+  /// Newest first. `before` is the id of the last row of the previous page.
+  pub fn list(
+    &self,
+    filter: ListFilter<'_>,
+    before: Option<&str>,
+    limit: u32,
+  ) -> rusqlite::Result<Vec<LinkSummary>> {
+    let owner = match filter {
+      ListFilter::Owner(sub) => Some(sub),
+      ListFilter::All => None,
+    };
+    let conn = self.0.lock().unwrap();
+    let mut stmt = conn.prepare(
+      "SELECT id, url, created_at, headers, owner_sub, owner_client FROM links
+       WHERE (?1 IS NULL OR owner_sub = ?1)
+         AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
+       ORDER BY rowid DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![owner, before, limit], |row| {
+      Ok(LinkSummary {
+        id: row.get(0)?,
+        url: row.get(1)?,
+        created_at: row.get(2)?,
+        headers: serde_json::from_str(&row.get::<_, String>(3)?).unwrap_or_default(),
+        owner_sub: row.get(4)?,
+        owner_client: row.get(5)?,
+      })
+    })?;
+    rows.collect()
+  }
+
+  /// Returns Ok(false) if there was no such link.
+  pub fn delete(&self, id: &str) -> rusqlite::Result<bool> {
+    let conn = self.0.lock().unwrap();
+    Ok(conn.execute("DELETE FROM links WHERE id = ?1", [id])? == 1)
   }
 
   pub fn get_url(&self, id: &str) -> rusqlite::Result<Option<String>> {
@@ -71,7 +167,9 @@ mod tests {
   #[test]
   fn insert_then_get_roundtrip() {
     let db = Db::open(":memory:").unwrap();
-    assert!(db.insert("abc1234", "https://example.com/", "[]").unwrap());
+    assert!(db
+      .insert("abc1234", "https://example.com/", "[]", None)
+      .unwrap());
     assert_eq!(
       db.get_url("abc1234").unwrap(),
       Some("https://example.com/".to_string())
@@ -87,9 +185,11 @@ mod tests {
   #[test]
   fn insert_duplicate_id_returns_false() {
     let db = Db::open(":memory:").unwrap();
-    assert!(db.insert("abc1234", "https://example.com/", "[]").unwrap());
+    assert!(db
+      .insert("abc1234", "https://example.com/", "[]", None)
+      .unwrap());
     assert!(!db
-      .insert("abc1234", "https://other.example/", "[]")
+      .insert("abc1234", "https://other.example/", "[]", None)
       .unwrap());
     // original mapping is untouched
     assert_eq!(
@@ -110,7 +210,7 @@ mod tests {
     let db = Db::open(":memory:").unwrap();
     let headers = r#"[["Set-Cookie","a=1"],["Set-Cookie","b=2"],["X-Demo","x"]]"#;
     assert!(db
-      .insert("abc1234", "https://example.com/", headers)
+      .insert("abc1234", "https://example.com/", headers, None)
       .unwrap());
     let (url, parsed) = db.get_link("abc1234").unwrap().unwrap();
     assert_eq!(url, "https://example.com/");
@@ -122,6 +222,133 @@ mod tests {
         ("X-Demo".to_string(), "x".to_string()),
       ]
     );
+  }
+
+  const ALICE: Owner<'static> = Owner {
+    sub: "sub-alice",
+    client: "machine-a",
+  };
+  const BOB: Owner<'static> = Owner {
+    sub: "sub-bob",
+    client: "machine-b",
+  };
+
+  fn ids(rows: &[LinkSummary]) -> Vec<&str> {
+    rows.iter().map(|r| r.id.as_str()).collect()
+  }
+
+  #[test]
+  fn migration_upgrades_a_pre_ownership_database_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let path = path.to_str().unwrap();
+    {
+      // The schema lonkd shipped before ownership existed.
+      let conn = Connection::open(path).unwrap();
+      conn
+        .execute_batch(
+          "CREATE TABLE links (
+             id TEXT PRIMARY KEY, url TEXT NOT NULL, created_at TEXT NOT NULL,
+             headers TEXT NOT NULL DEFAULT '[]');
+           INSERT INTO links (id, url, created_at) VALUES ('old0001', 'https://old.example/', '2026-01-01 00:00:00');",
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+      // Twice: the second open must be a no-op, not a failed ALTER.
+      let db = Db::open(path).unwrap();
+      assert_eq!(
+        db.get_url_owner("old0001").unwrap(),
+        Some(("https://old.example/".to_string(), None))
+      );
+      let version: i64 = db
+        .0
+        .lock()
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+      assert_eq!(version, 1);
+    }
+    let db = Db::open(path).unwrap();
+    assert!(db
+      .insert("new0001", "https://new.example/", "[]", Some(ALICE))
+      .unwrap());
+    assert_eq!(
+      ids(&db.list(ListFilter::All, None, 10).unwrap()),
+      ["new0001", "old0001"]
+    );
+  }
+
+  #[test]
+  fn insert_records_owner_and_list_filters_by_it() {
+    let db = Db::open(":memory:").unwrap();
+    db.insert("a000001", "https://a.example/1", "[]", Some(ALICE))
+      .unwrap();
+    db.insert("b000001", "https://b.example/1", "[]", Some(BOB))
+      .unwrap();
+    db.insert("n000001", "https://n.example/1", "[]", None)
+      .unwrap();
+    db.insert(
+      "a000002",
+      "https://a.example/2",
+      r#"[["X-A","1"]]"#,
+      Some(ALICE),
+    )
+    .unwrap();
+
+    let mine = db.list(ListFilter::Owner("sub-alice"), None, 10).unwrap();
+    assert_eq!(ids(&mine), ["a000002", "a000001"]);
+    assert_eq!(mine[0].owner_client.as_deref(), Some("machine-a"));
+    assert_eq!(mine[0].headers, vec![("X-A".to_string(), "1".to_string())]);
+    assert_eq!(mine[0].created_at.len(), "2026-01-02 03:04:05".len());
+
+    let all = db.list(ListFilter::All, None, 10).unwrap();
+    assert_eq!(ids(&all), ["a000002", "n000001", "b000001", "a000001"]);
+    assert_eq!(all[1].owner_sub, None);
+
+    assert_eq!(
+      db.get_url_owner("b000001").unwrap().unwrap().1.as_deref(),
+      Some("sub-bob")
+    );
+    assert!(db
+      .list(ListFilter::Owner("nobody"), None, 10)
+      .unwrap()
+      .is_empty());
+  }
+
+  #[test]
+  fn list_pages_with_limit_and_before() {
+    let db = Db::open(":memory:").unwrap();
+    for n in 1..=5 {
+      db.insert(
+        &format!("a00000{n}"),
+        "https://a.example/",
+        "[]",
+        Some(ALICE),
+      )
+      .unwrap();
+    }
+    let filter = ListFilter::Owner("sub-alice");
+    let first = db.list(filter, None, 2).unwrap();
+    assert_eq!(ids(&first), ["a000005", "a000004"]);
+    let second = db.list(filter, Some("a000004"), 2).unwrap();
+    assert_eq!(ids(&second), ["a000003", "a000002"]);
+    let third = db.list(filter, Some("a000002"), 2).unwrap();
+    assert_eq!(ids(&third), ["a000001"]);
+    assert!(db.list(filter, Some("nosuch1"), 2).unwrap().is_empty());
+  }
+
+  #[test]
+  fn delete_removes_only_that_link() {
+    let db = Db::open(":memory:").unwrap();
+    db.insert("a000001", "https://a.example/", "[]", Some(ALICE))
+      .unwrap();
+    db.insert("a000002", "https://a.example/", "[]", Some(ALICE))
+      .unwrap();
+    assert!(db.delete("a000001").unwrap());
+    assert!(!db.delete("a000001").unwrap());
+    assert_eq!(db.get_url("a000001").unwrap(), None);
+    assert!(db.get_url("a000002").unwrap().is_some());
   }
 
   #[test]

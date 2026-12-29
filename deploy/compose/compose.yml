@@ -1,0 +1,64 @@
+# lonkd with Keycloak as its token issuer. Walkthrough: docs/guide/auth.md
+#
+#   cp .env.example .env    # then set KC_BOOTSTRAP_ADMIN_PASSWORD
+#   docker compose up -d --build
+#
+# This runs Keycloak in development mode (HTTP, embedded database). Read the
+# "Production" section of the guide before exposing it.
+name: lonk
+
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KC_BOOTSTRAP_ADMIN_USERNAME:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_BOOTSTRAP_ADMIN_PASSWORD:?copy .env.example to .env and set KC_BOOTSTRAP_ADMIN_PASSWORD}
+      # Fixes the issuer URL in tokens no matter which address a client used,
+      # while still letting lonkd fetch keys over the compose network.
+      KC_HOSTNAME: ${KEYCLOAK_URL:-http://localhost:8080}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+      # Substituted into lonk-realm.json (redirect URIs of the web client).
+      LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-http://localhost:8000}
+    ports:
+      - "${KEYCLOAK_BIND:-127.0.0.1:8080}:8080"
+    volumes:
+      - keycloak-data:/opt/keycloak/data
+      - ./lonk-realm.json:/opt/keycloak/data/import/lonk-realm.json:ro
+    healthcheck:
+      # The image has no curl; speak HTTP to the management port with bash.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 &&
+          printf 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"status": "UP"' <&3
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 20s
+    restart: unless-stopped
+
+  lonkd:
+    image: ghcr.io/georgeipsum/lonk:latest
+    build:
+      context: ../..
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    environment:
+      LONK_OIDC_ISSUER: ${KEYCLOAK_URL:-http://localhost:8080}/realms/lonk
+      # The issuer URL above is the outside address; inside the compose
+      # network Keycloak is reached by service name.
+      LONK_OIDC_JWKS_URL: http://keycloak:8080/realms/lonk/protocol/openid-connect/certs
+      LONK_PUBLIC_URL: ${LONK_PUBLIC_URL:-http://localhost:8000}
+    ports:
+      - "${LONKD_BIND:-127.0.0.1:8000}:8000"
+    volumes:
+      - lonk-data:/data
+    restart: unless-stopped
+
+volumes:
+  keycloak-data:
+  lonk-data:
