@@ -567,14 +567,7 @@ impl Db {
     let Some((root, owner)) = found else {
       return Ok(false);
     };
-    tx.execute("DELETE FROM links WHERE id = ?1", [id])?;
-    // The count of pointers made outlives each pointer, but not the whole
-    // family: with nothing left to point at, it has nothing left to limit.
-    tx.execute(
-      "DELETE FROM pointer_families
-       WHERE root = ?1 AND NOT EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
-      [&root],
-    )?;
+    remove(&tx, id, &root)?;
     if let Some(actor) = actor {
       record(
         &tx,
@@ -586,6 +579,45 @@ impl Db {
     }
     tx.commit()?;
     Ok(true)
+  }
+
+  /// Delete links that expired more than `secs` seconds ago, at most
+  /// `limit` of them, oldest first, and return their slugs. Disabled links
+  /// are left: disabling is for keeping the record. With `dry_run` nothing
+  /// is deleted. A purge that deleted anything is one audit entry.
+  pub fn purge_expired(
+    &self,
+    secs: i64,
+    limit: u32,
+    dry_run: bool,
+  ) -> rusqlite::Result<Vec<String>> {
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let due: Vec<(String, String)> = {
+      let mut stmt = tx.prepare(
+        "SELECT id, COALESCE(points_to, id) FROM links
+         WHERE expires_at IS NOT NULL AND expires_at <= ?1 AND disabled_at IS NULL
+         ORDER BY expires_at, rowid LIMIT ?2",
+      )?;
+      let rows = stmt.query_map(rusqlite::params![now() - secs, limit], |row| {
+        Ok((row.get(0)?, row.get(1)?))
+      })?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    if !dry_run && !due.is_empty() {
+      for (id, root) in &due {
+        remove(&tx, id, root)?;
+      }
+      record(
+        &tx,
+        Some(SYSTEM),
+        "link.purge",
+        None,
+        Some(serde_json::json!({ "count": due.len() })),
+      )?;
+      tx.commit()?;
+    }
+    Ok(due.into_iter().map(|(id, _)| id).collect())
   }
 
   /// The audit log, newest first. `before` is the id of the last entry of
@@ -715,6 +747,25 @@ fn owned(conn: &Connection, sub: &str) -> rusqlite::Result<u64> {
       |row| row.get::<_, i64>(0),
     )
     .map(|n| n as u64)
+}
+
+/// The actor of what the server does by itself.
+pub const SYSTEM: Owner<'static> = Owner {
+  sub: "lonkd",
+  client: "lonkd",
+};
+
+/// Delete link `id`, whose family is `root`, and the family's record if
+/// that was its last member: the count of pointers made outlives each
+/// pointer, but with nothing left to point at it has nothing left to limit.
+fn remove(conn: &Connection, id: &str, root: &str) -> rusqlite::Result<()> {
+  conn.execute("DELETE FROM links WHERE id = ?1", [id])?;
+  conn.execute(
+    "DELETE FROM pointer_families
+     WHERE root = ?1 AND NOT EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
+    [root],
+  )?;
+  Ok(())
 }
 
 /// What an audit entry says when the actor acted on a link that is not

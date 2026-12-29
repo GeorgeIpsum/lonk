@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod db;
 pub mod rate;
 pub mod routes;
@@ -31,6 +32,9 @@ pub struct Settings {
   /// How fast one owner may create links. `None` is no limit. Admins are
   /// exempt, and with auth off nothing is limited.
   pub create_rate: Option<rate::Rate>,
+  /// Links that expired longer ago than this many seconds are deleted.
+  /// `None` keeps them until someone deletes them.
+  pub purge_expired_after: Option<u64>,
 }
 
 /// Who may choose the slug of a link they create, instead of getting a
@@ -68,6 +72,7 @@ impl Default for Settings {
       audit_retention_days: None,
       max_links_per_owner: None,
       create_rate: None,
+      purge_expired_after: None,
     }
   }
 }
@@ -133,6 +138,12 @@ impl Settings {
       settings.create_rate =
         Some(rate::Rate::parse(&raw).map_err(|e| format!("LONK_CREATE_RATE: {e}"))?);
     }
+    if let Some(raw) = get("LONK_PURGE_EXPIRED_AFTER").filter(|raw| !raw.trim().is_empty()) {
+      settings.purge_expired_after = Some(
+        lonk_core::expiry::parse_duration(&raw)
+          .map_err(|e| format!("LONK_PURGE_EXPIRED_AFTER: {e}"))?,
+      );
+    }
     if let Some(raw) = get("LONK_AUDIT_RETENTION_DAYS").filter(|raw| !raw.trim().is_empty()) {
       settings.audit_retention_days = match raw.trim().parse::<u32>() {
         Ok(days) if (1..=36500).contains(&days) => Some(days),
@@ -164,8 +175,25 @@ fn limit_default(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Op
   }
 }
 
+/// How many expired links one purge transaction deletes.
+pub const PURGE_BATCH: u32 = 500;
+
 /// What the server tidies up by itself. Run at startup and then hourly.
 pub fn housekeep(db: &db::Db, settings: &Settings) {
+  if let Some(secs) = settings.purge_expired_after {
+    // In batches, so a first run on an old database does not hold the
+    // connection for long.
+    loop {
+      match db.purge_expired(secs as i64, PURGE_BATCH, false) {
+        Ok(gone) if gone.len() < PURGE_BATCH as usize => break,
+        Ok(_) => {}
+        Err(e) => {
+          eprintln!("lonkd: could not purge expired links: {e}");
+          break;
+        }
+      }
+    }
+  }
   if let Some(days) = settings.audit_retention_days {
     if let Err(e) = db.trim_audit(i64::from(days) * 86_400) {
       eprintln!("lonkd: could not trim the audit log: {e}");
@@ -335,6 +363,12 @@ mod tests {
     assert!(from(&[("LONK_CREATE_RATE", "fast")])
       .unwrap_err()
       .contains("LONK_CREATE_RATE"));
+    assert_eq!(Settings::default().purge_expired_after, None);
+    let purging = from(&[("LONK_PURGE_EXPIRED_AFTER", "30d")]).unwrap();
+    assert_eq!(purging.purge_expired_after, Some(30 * 86_400));
+    assert!(from(&[("LONK_PURGE_EXPIRED_AFTER", "soon")])
+      .unwrap_err()
+      .contains("LONK_PURGE_EXPIRED_AFTER"));
     assert_eq!(Settings::default().audit_retention_days, None);
     let kept = from(&[("LONK_AUDIT_RETENTION_DAYS", "90")]).unwrap();
     assert_eq!(kept.audit_retention_days, Some(90));

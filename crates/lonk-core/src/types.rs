@@ -219,8 +219,8 @@ pub struct AuditEntry {
   pub at: String,
   pub actor_sub: String,
   pub actor_client: String,
-  /// `link.create`, `link.delete`, `link.disable`, `link.enable` or
-  /// `pointer.create`.
+  /// `link.create`, `link.delete`, `link.disable`, `link.enable`,
+  /// `pointer.create` or `link.purge`.
   pub action: String,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub link_id: Option<String>,

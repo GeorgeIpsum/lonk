@@ -446,6 +446,7 @@ const ACTIONS: Record<string, string> = {
   'link.disable': 'disabled',
   'link.enable': 'enabled',
   'pointer.create': 'created the pointer',
+  'link.purge': 'purged expired links',
 };
 
 // The audit log, for admins: the 50 most recent changes.

@@ -30,6 +30,7 @@ single SQLite file.
 | `LONK_CUSTOM_SLUGS` | Who may [choose a link's slug](#choosing-the-slug): `off`, `admin` (only `lonk-admin`) or `user` (anyone who may create links). With auth off there are no admins, so `admin` means nobody. | `admin` |
 | `LONK_MAX_LINKS_PER_OWNER` | The most unexpired links one owner may have (see [Quotas and rate limits](#quotas-and-rate-limits)). | unset (no limit) |
 | `LONK_CREATE_RATE` | How fast one owner may create links: `N/sec`, `N/min`, `N/hour` or `N/day`, e.g. `30/min`. | unset (no limit) |
+| `LONK_PURGE_EXPIRED_AFTER` | Delete links this long after they expire, e.g. `30d` (see [Cleaning up expired links](#cleaning-up-expired-links)). | unset (keep them) |
 | `LONK_AUDIT_RETENTION_DAYS` | Days to keep [audit log](#get-apiaudit) entries; older ones are dropped at startup and then hourly. From `1` to `36500`. | unset (keep all) |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
@@ -129,6 +130,35 @@ particular one:
 - **Afterwards.** The slug cannot be changed, and deleting the link frees
   it for anyone allowed to choose slugs. A link that has expired still
   holds its slug until it is deleted.
+
+#### Cleaning up expired links
+
+An expired link stops redirecting but stays in the database, so its owner
+can still see and delete it. To have the server delete them after a while,
+set `LONK_PURGE_EXPIRED_AFTER` to how long to keep them past their expiry
+(`12h`, `30d`, `8w`, the same forms as the CLI's `--expires`). The server
+then purges at startup and once an hour.
+
+- **What goes.** Links whose expiry passed at least that long ago. Links
+  that never expire are never purged, and neither are
+  [disabled](#post-apilinksiddisable-and-enable) links, since disabling is
+  for keeping the record.
+- **Pointers.** A [pointer](#post-apilinksidpointers) is a copy, so
+  purging an expired original leaves its pointers working. The family's
+  [limits](#pointer-limits) keep counting, and the original's slug is not
+  issued again while any of its pointers exists.
+- **Record.** Each purge that deletes anything writes one `link.purge`
+  entry to the [audit log](#get-apiaudit) with the number deleted.
+- **By hand.** `lonkd purge` does the same once, on the server host:
+
+  ```bash
+  lonkd purge --dry-run --older-than 30d   # list what would go, delete nothing
+  lonkd purge --older-than 30d             # delete, printing each slug
+  lonkd purge                              # use LONK_PURGE_EXPIRED_AFTER
+  ```
+
+  It works on the database file (`LONK_DB`), needs no token, and is safe
+  to run while the server is up. Run the dry run first on an old database.
 
 #### Quotas and rate limits
 
@@ -526,6 +556,7 @@ anyone else), and only with [authentication](auth.md#calling-the-api) on.
 | `pointer.create` | an admin creates a pointer | `points_to`: the link it was made from |
 | `link.disable`, `link.enable` | a link's state actually changes | `owner`, if it is not the actor's own link |
 | `link.delete` | a link is deleted | `owner`, if it is not the actor's own link |
+| `link.purge` | the server [deletes expired links](#cleaning-up-expired-links) | `count`: how many; the actor is `lonkd` and there is no `link_id` |
 
 - **What is in it.** The time, the actor (`sub` and client), the action
   and the slug. `detail.owner` is the owner's `sub`, or `null` for a link
