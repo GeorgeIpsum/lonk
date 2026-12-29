@@ -50,30 +50,49 @@ entirely.
 
 ## API reference
 
-| Endpoint            | Description                                               |
-| ------------------- | --------------------------------------------------------- |
-| `POST /api/links`   | Create a short link, optionally with custom response headers and an expiry. |
-| `POST /api/links/bulk` | Create several links in one request.                    |
-| `POST /api/valid`   | Validate a URL locally, no link is created.                |
-| `GET /<id>`          | `303` redirect to the original URL, carrying the link's custom response headers. |
-| `GET /<id>/qr`       | SVG QR code that encodes the short link's URL.              |
-| `GET /<id>/status`   | Live dead-link check against the stored destination.        |
-| `GET /api/links`     | The caller's links. Only when [authentication](auth.md) is on. |
-| `DELETE /api/links/<id>` | Delete a link. Only when authentication is on.          |
-| `POST /api/links/<id>/disable`, `/enable` | Switch a link off without deleting it, and back on. Only when authentication is on. |
-| `GET /api/audit` | Who changed what, for admins. Only when authentication is on. |
-| `GET /.well-known/oauth-protected-resource` | Which issuer to get tokens from. Only when authentication is on. |
+| Endpoint            | With auth on | Description                               |
+| ------------------- | ------------ | ----------------------------------------- |
+| `POST /api/links`   | token (user or admin) | Create a short link, optionally with custom response headers, an expiry, metadata and pointer settings. |
+| `POST /api/links/bulk` | token (user or admin) | Create several links in one request. |
+| `POST /api/valid`   | public       | Validate a URL locally, no link is created. |
+| `GET /api/features` | public       | Whether auth is on, and whether anyone may choose slugs. |
+| `GET /<id>`          | public       | `303` redirect to the original URL, carrying the link's custom response headers. |
+| `GET /<id>/qr`       | public       | SVG QR code that encodes the short link's URL. |
+| `GET /<id>/status`   | token (owner or admin) | Live dead-link check against the stored destination. |
+| `GET /api/links`     | token (user or admin) | The caller's links.              |
+| `GET /api/links/<id>` | token (owner, admin or reader) | One link with its metadata. |
+| `DELETE /api/links/<id>` | token (owner or admin) | Delete a link.               |
+| `POST /api/links/<id>/disable`, `/enable` | token (owner or admin) | Switch a link off without deleting it, and back on. |
+| `GET /api/audit`     | token (admin) | Who changed what. |
+| `POST /api/links/<id>/pointers` | token (admin) | A new link that takes over from a pointable one. |
+| `GET /api/whoami`    | token (any lonk role) | The caller as the server sees them. |
+| `GET /.well-known/oauth-protected-resource` | public | Which issuer to get tokens from. |
 
-The examples below are against a server with authentication off. With it
-on, `POST /api/links` and `GET /<id>/status` also need a token and a proof,
-and a request without them gets `401`; see
-[Authentication](auth.md#calling-the-api).
+**Who can create links depends on whether [authentication](auth.md) is
+on.**
+
+- **Off (the default):** every route is open. Anyone who can reach
+  `lonkd` can create links. The last eight routes in the table do not exist
+  and answer `404`.
+- **On (`LONK_OIDC_ISSUER` set):** every route marked "token" needs an
+  access token and a proof that the caller holds its key.
+  `POST /api/links` without them answers `401`, and `403` if the token carries
+  no lonk role or only the read-only one. Following a link, its QR code
+  and `POST /api/valid` stay public.
+
+The examples below are against a server with authentication off, so they
+show no `Authorization` header. With it on, add the token and proof as
+described under [Calling the API](auth.md#calling-the-api).
 
 All error responses share one shape: `{"error": "<message>"}`, with an
 HTTP status appropriate to the failure (`400` for validation errors, `404`
 for unknown links, `500` for server-side failures).
 
 ### `POST /api/links`
+
+With [authentication](auth.md) on this route needs a token: `401` without
+one, `403` without the `lonk-user` or `lonk-admin` role. With it off,
+anyone can call it.
 
 Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in": <seconds>}` —
 `headers` is optional and defaults to `[]`; at most 16 pairs (see
@@ -122,7 +141,10 @@ particular one:
 - **Who may.** Set by [`LONK_CUSTOM_SLUGS`](#environment-variables): by
   default only admins. Anyone else gets `403`, and no link is made.
   [`GET /api/whoami`](auth.md#what-each-role-sees-in-the-web-ui) reports
-  `"custom_slugs": true` to callers who may.
+  `"custom_slugs": true` to callers who may. With authentication off
+  there is no `whoami`; `GET /api/features` answers
+  `{"auth": false, "custom_slugs": true}` when everyone may, which is how
+  the web UI knows to show the field.
 - **What is allowed.** 3 to 64 characters from `A-Z a-z 0-9 - _`. Slugs
   are case-sensitive, like generated ones: `Sale` and `sale` are two
   links. `api`, `assets`, `index`, `qr` and `status` are reserved in any
@@ -164,6 +186,8 @@ then purges at startup and once an hour.
 
   It works on the database file (`LONK_DB`), needs no token, and is safe
   to run while the server is up. Run the dry run first on an old database.
+  With a [webhook](#webhooks) configured in its environment it queues a
+  `link.purged` event per link, which the running server delivers.
 
 #### Quotas and rate limits
 
@@ -671,9 +695,11 @@ Lonk-Signature: t=1793957470,v1=5f8b…
   its change, then sent within a few seconds, in order. Any `2xx` answer
   accepts it. Anything else (or no answer within 5 seconds) is retried
   after 30 seconds, 2 minutes, 10 minutes and then hourly, for 24 hours,
-  after which it is dropped and logged. Redirects are not followed.
+  after which it is dropped and logged. An event older than that is never
+  sent, even if it was never tried. Redirects are not followed.
 - **Duplicates and order.** A retry repeats the same `Lonk-Delivery`
-  number, so a receiver can ignore one it has already handled. A failing
+  number, so a receiver can ignore one it has already handled. Numbers
+  are never reused for another event. A failing
   event does not hold up later ones, so do not rely on strict order after
   a failure.
 - **`link.expired` is late.** Expiry is noticed by an hourly check, so the

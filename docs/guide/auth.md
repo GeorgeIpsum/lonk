@@ -42,7 +42,10 @@ Auth is on when `LONK_OIDC_ISSUER` is set, and off otherwise.
 | `DELETE /api/links/<id>` | 404 | the link's owner, or an admin |
 | `POST /api/links/<id>/disable`, `/enable` | 404 | the link's owner, or an admin |
 | `GET /api/audit` | 404 | admins: who changed what |
-| `GET /<id>`, `GET /<id>/qr`, `POST /api/valid`, the web UI | open | open |
+| `GET /api/links/<id>` | 404 | the link's owner, an admin, or a read-only client |
+| `POST /api/links/<id>/pointers` | 404 | an admin |
+| `GET /api/whoami` | 404 | any caller with a lonk role |
+| `GET /<id>`, `GET /<id>/qr`, `POST /api/valid`, `GET /api/features`, the web UI | open | open |
 | `GET /.well-known/oauth-protected-resource` | 404 | open |
 
 Short links themselves always redirect for everyone; auth governs who may

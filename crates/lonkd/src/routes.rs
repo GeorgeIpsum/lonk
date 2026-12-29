@@ -8,7 +8,7 @@ use rocket::serde::json::Json;
 use rocket::serde::Serialize;
 use rocket::State;
 
-use crate::db::{gen_slug, AuditFilter, Created, Db, Extras, ListFilter, Owner, Pointed};
+use crate::db::{gen_slug, AuditFilter, Created, Db, Extras, ListFilter, Owner, Pointed, Switched};
 use crate::rate::Limiter;
 use crate::Settings;
 use lonk_core::metadata::RefSetting;
@@ -598,21 +598,26 @@ pub fn enable_link(
   let Access::Principal(who) = admit(gate, auth)? else {
     return Err(api_error(Status::NotFound, "Not Found"));
   };
-  let link = match db.get_managed(id).map_err(db_error)? {
-    Some(link) if who.is_admin() || link.owner_sub.as_deref() == Some(who.sub.as_str()) => link,
+  match db.get_managed(id).map_err(db_error)? {
+    Some(link) if who.is_admin() || link.owner_sub.as_deref() == Some(who.sub.as_str()) => {}
     _ => return Err(not_found()),
-  };
-  if !who.is_admin() && link.disabled && link.disabled_by != link.owner_sub {
-    return Err(api_error(
-      Status::Forbidden,
-      "an admin disabled this link; only an admin can enable it",
-    ));
   }
   let actor = Owner {
     sub: &who.sub,
     client: &who.client_id,
   };
-  db.set_disabled(id, true, actor).map_err(db_error)?;
+  // Whether an admin holds the link disabled is decided together with the
+  // change, not before it.
+  if db
+    .switch(id, true, actor, who.is_admin())
+    .map_err(db_error)?
+    == Switched::Held
+  {
+    return Err(api_error(
+      Status::Forbidden,
+      "an admin disabled this link; only an admin can enable it",
+    ));
+  }
   Ok(Status::NoContent)
 }
 
@@ -829,6 +834,18 @@ pub fn whoami(
     sub: who.sub,
     client: who.client_id,
   })))
+}
+
+/// What an anonymous caller may do here that a page cannot otherwise find
+/// out. With auth on, `whoami` answers this for the person signed in; with
+/// auth off there is nobody to ask about, so this is the only way to tell.
+#[rocket::get("/api/features")]
+pub fn features(auth: &State<Auth>, settings: &State<Settings>) -> Json<serde_json::Value> {
+  let open = auth.config().is_none();
+  Json(serde_json::json!({
+    "auth": !open,
+    "custom_slugs": open && settings.custom_slugs.allows(None),
+  }))
 }
 
 /// RFC 9728 metadata telling clients which issuer to get tokens from.

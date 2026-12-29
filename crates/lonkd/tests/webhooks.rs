@@ -282,3 +282,44 @@ fn a_running_server_delivers_by_itself() {
   // With auth off there is no owner and no actor to name.
   assert!(body["link"]["owner_sub"].is_null() && body["actor"].is_null());
 }
+
+#[test]
+fn delivery_ids_are_not_reused_once_the_queue_drains() {
+  let db = db(false);
+  let (url, rx) = receiver(vec![200, 200]);
+  let hook = Webhook::new(url, Some(SECRET.into()), false).unwrap();
+  let mut ids = Vec::new();
+  for slug in ["abc1234", "def5678"] {
+    assert!(db
+      .insert(slug, "https://example.com/", "[]", Some(ALICE), None)
+      .unwrap());
+    assert_eq!(deliver_due(&db, &hook), 1);
+    assert!(db.due_webhooks(100).unwrap().is_empty());
+    ids.push(header(&rx.recv().unwrap(), "lonk-delivery").to_string());
+  }
+  assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn a_delivery_older_than_a_day_is_dropped_without_being_sent() {
+  let dir = tempfile::tempdir().unwrap();
+  let path = dir.path().join("lonk.db");
+  let db = Db::open(path.to_str().unwrap()).unwrap();
+  db.enable_webhooks(false);
+  assert!(db
+    .insert("abc1234", "https://example.com/", "[]", Some(ALICE), None)
+    .unwrap());
+  rusqlite::Connection::open(&path)
+    .unwrap()
+    .execute(
+      "UPDATE webhook_outbox SET created_at = created_at - 2 * 86400",
+      [],
+    )
+    .unwrap();
+  // A receiver that would accept it, and must never be asked.
+  let (url, rx) = receiver(vec![200]);
+  let hook = Webhook::new(url, Some(SECRET.into()), false).unwrap();
+  assert_eq!(deliver_due(&db, &hook), 0);
+  assert!(db.due_webhooks(100).unwrap().is_empty());
+  assert!(rx.try_recv().is_err());
+}

@@ -163,9 +163,9 @@ pub fn parse_export(text: &str) -> Result<Vec<serde_json::Value>, String> {
 }
 
 /// `lonkd purge`. Returns the process exit code.
-pub fn purge(db_path: &str, args: &[String], default_after: Option<u64>) -> i32 {
+pub fn purge(db_path: &str, args: &[String], settings: &crate::Settings) -> i32 {
   let mut dry_run = false;
-  let mut after = default_after;
+  let mut after = settings.purge_expired_after;
   let mut args = args.iter();
   while let Some(arg) = args.next() {
     match arg.as_str() {
@@ -199,6 +199,11 @@ pub fn purge(db_path: &str, args: &[String], default_after: Option<u64>) -> i32 
     Ok(db) => db,
     Err(code) => return code,
   };
+  // Queue `link.purged` events as the server's own purge does; the running
+  // server sends them.
+  if let Some(hook) = &settings.webhook {
+    db.enable_webhooks(hook.metadata);
+  }
   let mut total = 0usize;
   loop {
     // A dry run deletes nothing, so one pass over everything is the list.

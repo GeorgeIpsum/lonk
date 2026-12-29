@@ -179,7 +179,9 @@ is printed to standard error as `<url>: <reason>`, and the exit code is
 non-zero if any link was not made. `--batch` cannot be combined with URLs
 on the command line, `--slug`, `--qr` or `--qr-svg`. Against a server too
 old for [bulk creation](server.md#post-apilinksbulk) it falls back to one
-request per link.
+request per link. If the server takes fewer links per request than
+that (a lower `LONK_BULK_MAX`), the batch is split into smaller requests
+until it fits.
 
 ### Choosing the slug (`--slug`)
 

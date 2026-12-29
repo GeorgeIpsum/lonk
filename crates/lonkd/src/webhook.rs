@@ -128,19 +128,23 @@ pub fn deliver_due(db: &Db, hook: &Webhook) -> usize {
   };
   let mut sent = 0;
   for delivery in due {
-    let outcome = match send(hook, &delivery) {
-      Ok(()) => {
-        sent += 1;
-        db.webhook_done(delivery.id)
+    // Too old to be worth acting on, whether or not it was ever tried:
+    // a webhook switched back on after days must not replay them.
+    let stale = now() - delivery.created_at >= GIVE_UP_AFTER_SECS;
+    let outcome = if stale {
+      eprintln!(
+        "lonkd: dropping webhook delivery {} ({}): undelivered for a day",
+        delivery.id, delivery.event
+      );
+      db.webhook_done(delivery.id)
+    } else {
+      match send(hook, &delivery) {
+        Ok(()) => {
+          sent += 1;
+          db.webhook_done(delivery.id)
+        }
+        Err(_) => db.webhook_failed(delivery.id, backoff(delivery.attempts)),
       }
-      Err(why) if now() - delivery.created_at >= GIVE_UP_AFTER_SECS => {
-        eprintln!(
-          "lonkd: giving up on webhook delivery {} ({}): {why}",
-          delivery.id, delivery.event
-        );
-        db.webhook_done(delivery.id)
-      }
-      Err(_) => db.webhook_failed(delivery.id, backoff(delivery.attempts)),
     };
     if let Err(e) = outcome {
       eprintln!("lonkd: could not update the webhook queue: {e}");

@@ -313,6 +313,12 @@ export interface LonkClient {
    * whose link an admin disabled.
    */
   enableLink(id: string): Promise<void>;
+  /**
+   * What a caller who is not signed in may do. `custom_slugs` is `true` on
+   * a server with auth off that lets everyone choose slugs; with auth on,
+   * ask `whoami` instead. Resolves to `{}` on a server too old to say.
+   */
+  features(): Promise<{ auth?: boolean; custom_slugs?: boolean }>;
   /** How to log in to this server, or `null` if it has auth off. */
   authMetadata(): Promise<AuthMetadata | null>;
   /** `${base}/${id}` — the short link itself. */
@@ -399,6 +405,14 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
     disableLink: (id) =>
       authed<void>('POST', `${base}/api/links/${encodeURIComponent(id)}/disable`),
     enableLink: (id) => authed<void>('POST', `${base}/api/links/${encodeURIComponent(id)}/enable`),
+    features: async () => {
+      try {
+        return await request<{ auth?: boolean; custom_slugs?: boolean }>(`${base}/api/features`);
+      } catch (err) {
+        if (err instanceof LonkError && err.status === 404) return {};
+        throw err;
+      }
+    },
     authMetadata: async () => {
       try {
         return await request<AuthMetadata>(`${base}/.well-known/oauth-protected-resource`);
