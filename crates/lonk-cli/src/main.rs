@@ -27,9 +27,18 @@ fn main() {
 
 fn run(cli: Cli) -> i32 {
   match &cli.cmd {
-    Some(Cmd::Setup { base_url, cacert }) => {
+    Some(Cmd::Setup {
+      base_url,
+      cacert,
+      expires,
+    }) => {
       let profile = cli.profile.as_deref().unwrap_or("default");
-      run_setup(base_url.clone(), cacert.as_deref(), profile)
+      run_setup(
+        base_url.clone(),
+        cacert.as_deref(),
+        expires.as_deref(),
+        profile,
+      )
     }
     Some(Cmd::Status { ref target }) => run_status(target, cli.profile.as_deref()),
     Some(Cmd::Keygen { force }) => run_keygen(profile_name(&cli), *force),
@@ -121,8 +130,32 @@ fn absolute(path: &str) -> Result<String, String> {
     .ok_or_else(|| format!("{path} is not a UTF-8 path"))
 }
 
-fn run_setup(base_url: Option<String>, cacert: Option<&str>, profile: &str) -> i32 {
-  let raw = match base_url.or_else(prompt_base_url) {
+/// `--expires` as given: `Ok(None)` for "never", else the seconds.
+fn parse_expires(raw: &str) -> Result<Option<u64>, String> {
+  if raw.trim().eq_ignore_ascii_case("never") {
+    return Ok(None);
+  }
+  lonk_core::expiry::parse_duration(raw).map(Some)
+}
+
+fn run_setup(
+  base_url: Option<String>,
+  cacert: Option<&str>,
+  expires: Option<&str>,
+  profile: &str,
+) -> i32 {
+  let path = config::config_path();
+  let mut cfg = match config::Config::load(&path) {
+    Ok(c) => c,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+  // Changing an option of an existing profile needs no URL.
+  let existing = cfg.base_url(profile).map(str::to_string);
+  let keep = existing.filter(|_| cacert.is_some() || expires.is_some());
+  let raw = match base_url.or(keep).or_else(prompt_base_url) {
     Some(url) => url,
     None => {
       eprintln!("no base url given and stdin is not a terminal");
@@ -150,31 +183,43 @@ fn run_setup(base_url: Option<String>, cacert: Option<&str>, profile: &str) -> i
     }
     None => None,
   };
-
-  let path = config::config_path();
-  let mut cfg = match config::Config::load(&path) {
-    Ok(c) => c,
-    Err(e) => {
+  // `Some(None)` clears the default; `None` leaves it as it is.
+  let expires = match expires.map(|raw| parse_expires(raw).map(|secs| secs.map(|_| raw.trim()))) {
+    Some(Ok(value)) => Some(value.map(str::to_string)),
+    Some(Err(e)) => {
       eprintln!("{e}");
       return EXIT_USAGE;
     }
+    None => None,
   };
-  // Pointing a profile at a different server ends its login there.
+
+  // Pointing a profile at a different server ends its login there. The
+  // default expiry is the user's preference, not the server's: it stays.
   let same_server = cfg.base_url(profile) == Some(base.as_str());
   if !same_server {
-    cfg
-      .profiles
-      .insert(profile.to_string(), config::Profile::new(base.clone()));
+    let mut fresh = config::Profile::new(base.clone());
+    fresh.expires = cfg.profiles.get(profile).and_then(|p| p.expires.clone());
+    cfg.profiles.insert(profile.to_string(), fresh);
     auth::forget_token(profile);
   }
-  if let (Some(cacert), Some(entry)) = (cacert, cfg.profiles.get_mut(profile)) {
-    entry.ca_cert = Some(cacert);
+  let mut default_expiry = None;
+  if let Some(entry) = cfg.profiles.get_mut(profile) {
+    if let Some(cacert) = cacert {
+      entry.ca_cert = Some(cacert);
+    }
+    if let Some(expires) = expires {
+      entry.expires = expires;
+    }
+    default_expiry = entry.expires.clone();
   }
   if let Err(e) = cfg.save(&path) {
     eprintln!("{e}");
     return EXIT_USAGE;
   }
   eprintln!("profile '{profile}' -> {base} saved to {}", path.display());
+  if let Some(after) = default_expiry {
+    eprintln!("new links expire after {after} unless --expires says otherwise");
+  }
   EXIT_OK
 }
 
@@ -222,15 +267,37 @@ fn run_shorten(cli: &Cli) -> i32 {
     return EXIT_USAGE;
   }
 
-  // 3. resolve the server (and login, if any) from the profile
+  // 3. an expiry on the command line, checked before any network traffic
+  let asked = match cli.expires.as_deref().map(parse_expires) {
+    Some(Ok(expiry)) => Some(expiry),
+    Some(Err(e)) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+    None => None,
+  };
+
+  // 4. resolve the server (and login, if any) from the profile
   let target = match resolve_target(cli.profile.as_deref()) {
     Ok(t) => t,
     Err(code) => return code,
   };
 
-  // 4. shorten in input order, fail fast
+  // 5. no expiry asked for: fall back to the profile's default, if it has one
+  let expires_in = match asked {
+    Some(expiry) => expiry,
+    None => match profile_expiry(cli.profile.as_deref().unwrap_or("default")) {
+      Ok(expiry) => expiry,
+      Err(e) => {
+        eprintln!("{e}");
+        return EXIT_USAGE;
+      }
+    },
+  };
+
+  // 6. shorten in input order, fail fast
   for (i, url) in cli.urls.iter().enumerate() {
-    match shorten_one(&target, url, &headers) {
+    match shorten_one(&target, url, &headers, expires_in) {
       Ok(short) => {
         if i > 0 && cli.qr {
           println!();
@@ -459,15 +526,28 @@ fn run_status(target: &str, profile: Option<&str>) -> i32 {
   }
 }
 
+/// The profile's default link lifetime in seconds; `None` if it has none.
+fn profile_expiry(profile: &str) -> Result<Option<u64>, String> {
+  let cfg = config::Config::load(&config::config_path())?;
+  match cfg.profiles.get(profile).and_then(|p| p.expires.as_deref()) {
+    Some(raw) => {
+      parse_expires(raw).map_err(|e| format!("profile '{profile}' has a bad default expiry: {e}"))
+    }
+    None => Ok(None),
+  }
+}
+
 /// POST one url; Ok(full short url), Err((exit code, message)).
 fn shorten_one(
   target: &Target,
   url: &str,
   headers: &[(String, String)],
+  expires_in: Option<u64>,
 ) -> Result<String, (i32, String)> {
   let body = serde_json::to_value(lonk_core::types::CreateLinkReq {
     url: url.to_string(),
     headers: headers.to_vec(),
+    expires_in,
   })
   .map_err(|e| (EXIT_USAGE, e.to_string()))?;
   let resp =
@@ -475,7 +555,16 @@ fn shorten_one(
   let body: lonk_core::types::LinkResp = resp
     .into_json()
     .map_err(|e| (EXIT_NETWORK, format!("bad response: {e}")))?;
-  Ok(format!("{}{}", target.base, body.short_url))
+  let short = format!("{}{}", target.base, body.short_url);
+  // A server from before link expiry ignores the request for one. Saying
+  // nothing would leave a permanent link the user believes is temporary.
+  if expires_in.is_some() && body.expires_at.is_none() {
+    return Err((
+      EXIT_NETWORK,
+      format!("the server does not support link expiry; {short} was created and will not expire"),
+    ));
+  }
+  Ok(short)
 }
 
 fn run_keygen(profile: &str, force: bool) -> i32 {
@@ -722,9 +811,14 @@ fn run_list(all: bool, owner: Option<&str>, limit: u32, profile: Option<&str>) -
       }
     };
     for row in &rows {
+      let expires = match (&row.expires_at, row.expired) {
+        (Some(at), true) => format!("{at} (expired)"),
+        (Some(at), false) => at.clone(),
+        (None, _) => "-".to_string(),
+      };
       let mut line = format!(
-        "{}/{}\t{}\t{}",
-        target.base, row.id, row.url, row.created_at
+        "{}/{}\t{}\t{}\t{}",
+        target.base, row.id, row.url, row.created_at, expires
       );
       if show_owner {
         line.push('\t');

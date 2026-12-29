@@ -15,12 +15,20 @@
   </p>
   <form id="form">
     <input type="url" id="url" placeholder="https://example.com/very/long/url" required>
+    <select id="expires" aria-label="Link expiry">
+      <option value="">Never expires</option>
+      <option value="3600">Expires in 1 hour</option>
+      <option value="86400">Expires in 1 day</option>
+      <option value="604800">Expires in 7 days</option>
+      <option value="2592000">Expires in 30 days</option>
+    </select>
     <button type="submit">Shorten</button>
   </form>
   <p id="error" role="alert" hidden></p>
   <section id="result" hidden>
     <a id="short" href=""></a>
     <button id="copy" type="button">Copy</button>
+    <p id="expiry" class="hint" hidden></p>
     <img id="qr" alt="QR code for the short link" width="256" height="256">
   </section>
   <details id="advanced">

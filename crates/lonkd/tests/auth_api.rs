@@ -122,7 +122,7 @@ impl World {
   /// A link from before auth was switched on: no owner.
   fn legacy_link(&self, id: &str) {
     let db = Db::open(&self.db_path).unwrap();
-    assert!(db.insert(id, DEAD_URL, "[]", None).unwrap());
+    assert!(db.insert(id, DEAD_URL, "[]", None, None).unwrap());
   }
 }
 
@@ -446,6 +446,70 @@ fn legacy_unowned_links_redirect_for_all_but_are_managed_only_by_admins() {
     w.client.get("/old0001").dispatch().status(),
     Status::NotFound
   );
+}
+
+#[test]
+fn an_expired_link_is_listed_as_such_and_can_only_be_deleted() {
+  let w = world();
+  let (a, b) = (alice(), bob());
+  let live = w.create(&a, "https://example.com/live");
+  {
+    let db = Db::open(&w.db_path).unwrap();
+    let owner = lonkd::db::Owner {
+      sub: a.sub,
+      client: a.client,
+    };
+    let past = Some(lonkd::db::now() - 60);
+    assert!(db
+      .insert("gone001", DEAD_URL, "[]", Some(owner), past)
+      .unwrap());
+  }
+  assert_eq!(
+    w.client.get("/gone001").dispatch().status(),
+    Status::NotFound
+  );
+  // Not even its owner can probe it: there is nothing left to probe.
+  assert_eq!(
+    w.send(&a, Method::Get, "/gone001/status", None).status(),
+    Status::NotFound
+  );
+
+  let rows = w.list(&a, "/api/links");
+  assert_eq!(ids(&rows), ["gone001", live.as_str()]);
+  assert_eq!(rows[0]["expired"], true);
+  assert!(rows[0]["expires_at"].is_string());
+  assert!(rows[1].get("expired").is_none());
+  assert!(rows[1].get("expires_at").is_none());
+
+  // The owner tidies it away; nobody else can.
+  assert_eq!(
+    w.send(&b, Method::Delete, "/api/links/gone001", None)
+      .status(),
+    Status::NotFound
+  );
+  assert_eq!(
+    w.send(&a, Method::Delete, "/api/links/gone001", None)
+      .status(),
+    Status::NoContent
+  );
+  assert_eq!(ids(&w.list(&a, "/api/links")), [live.as_str()]);
+}
+
+#[test]
+fn an_authenticated_create_can_set_an_expiry() {
+  let w = world();
+  let a = alice();
+  let res = w.send(
+    &a,
+    Method::Post,
+    "/api/links",
+    Some(r#"{"url": "https://example.com/week", "expires_in": 604800}"#),
+  );
+  assert_eq!(res.status(), Status::Created);
+  let body: Value = res.into_json().unwrap();
+  let rows = w.list(&a, "/api/links");
+  assert_eq!(rows[0]["expires_at"], body["expires_at"]);
+  assert!(rows[0].get("expired").is_none());
 }
 
 #[test]
