@@ -1,3 +1,6 @@
+# Every ecosystem is grouped, so a week brings at most two pull requests for
+# npm and for cargo (minor and patch together, majors together) and one for
+# each of the others.
 version: 2
 updates:
   - package-ecosystem: npm
@@ -13,6 +16,11 @@ updates:
       npm:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      # Majors come as one pull request too, apart from the safe updates
+      # so a breaking change does not hold those back.
+      npm-major:
+        patterns: ["*"]
+        update-types: ["major"]
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -26,6 +34,11 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+      # Majors come as one pull request too, apart from the safe updates
+      # so a breaking change does not hold those back.
+      cargo-major:
+        patterns: ["*"]
+        update-types: ["major"]
   - package-ecosystem: docker
     directory: /
     schedule:
