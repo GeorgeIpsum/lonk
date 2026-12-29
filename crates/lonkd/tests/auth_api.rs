@@ -780,7 +780,7 @@ fn an_expired_link_is_gone_for_a_reader_but_not_its_owner() {
       expires_at: Some(lonkd::db::now() - 60),
       metadata: Some(r#"{"order":7}"#),
       ref_param: None,
-      pointable: false,
+      ..Default::default()
     };
     assert!(db
       .insert_with("gone001", DEAD_URL, "[]", Some(owner), extras)
@@ -1045,6 +1045,7 @@ fn a_pointer_refreshes_an_expired_link_and_survives_its_deletion() {
       metadata: Some(r#"{"order":7}"#),
       ref_param: None,
       pointable: true,
+      ..Default::default()
     };
     assert!(db
       .insert_with(
@@ -1154,6 +1155,182 @@ fn one_link_can_have_several_independent_pointers() {
   assert_eq!(location(one), None);
   assert!(location(two).is_some());
   assert!(location(old).is_some());
+}
+
+fn limited(live: &str, total: &str) -> String {
+  format!(
+    r#"{{"url": "https://example.com/l", "pointable": true,
+        "max_live_pointers": {live}, "max_total_pointers": {total}}}"#
+  )
+}
+
+#[test]
+fn the_live_limit_frees_a_slot_and_the_total_limit_does_not() {
+  let w = world();
+  let a = alice();
+  let made = create_body(&w, &a, &limited("1", "3"));
+  assert_eq!(made["max_live_pointers"], 1);
+  assert_eq!(made["max_total_pointers"], 3);
+  let old = made["id"].as_str().unwrap();
+  let counts = |id: &str| {
+    let res = w.send(&admin(), Method::Get, &format!("/api/links/{id}"), None);
+    res.into_json::<Value>().unwrap()["pointers"].clone()
+  };
+  assert_eq!(counts(old), serde_json::json!({"live": 0, "total": 0}));
+
+  let (status, first) = point(&w, &admin(), old, "{}");
+  assert_eq!(status, Status::Created);
+  // The pointer carries the limits, and the list shows them.
+  assert_eq!(first["max_live_pointers"], 1);
+  assert_eq!(first["max_total_pointers"], 3);
+  assert_eq!(w.list(&a, "/api/links")[0]["max_total_pointers"], 3);
+  let one = first["id"].as_str().unwrap();
+
+  // One live pointer is all this link allows, whichever member is asked.
+  for target in [old, one] {
+    let (status, body) = point(&w, &admin(), target, "{}");
+    assert_eq!(status, Status::Conflict);
+    assert_eq!(
+      body["error"],
+      "this link has reached its limit of live pointers"
+    );
+  }
+  assert_eq!(counts(one), serde_json::json!({"live": 1, "total": 1}));
+
+  // Deleting it frees the live slot, but it still counts toward the total.
+  let delete = |id: &str| {
+    let uri = format!("/api/links/{id}");
+    assert_eq!(
+      w.send(&admin(), Method::Delete, &uri, None).status(),
+      Status::NoContent
+    );
+  };
+  delete(one);
+  let (_, second) = point(&w, &admin(), old, "{}");
+  delete(second["id"].as_str().unwrap());
+  let (status, third) = point(&w, &admin(), old, "{}");
+  assert_eq!(status, Status::Created);
+  assert_eq!(counts(old), serde_json::json!({"live": 1, "total": 3}));
+
+  // Three have been made. With both limits reached the total is the one
+  // reported, and freeing the live slot no longer helps.
+  let total = "this link has reached its limit of pointers";
+  assert_eq!(point(&w, &admin(), old, "{}").1["error"], total);
+  delete(third["id"].as_str().unwrap());
+  let (status, body) = point(&w, &admin(), old, "{}");
+  assert_eq!(status, Status::Conflict);
+  assert_eq!(body["error"], total);
+  assert_eq!(counts(old), serde_json::json!({"live": 0, "total": 3}));
+}
+
+#[test]
+fn only_an_admin_sees_how_many_pointers_a_link_has() {
+  let w = world();
+  let a = alice();
+  let made = create_body(&w, &a, &limited("2", "null"));
+  assert_eq!(made["max_live_pointers"], 2);
+  assert!(made.get("max_total_pointers").is_none());
+  let old = made["id"].as_str().unwrap();
+  point(&w, &admin(), old, "{}");
+  let uri = format!("/api/links/{old}");
+  let seen = |who: &Caller| w.send(who, Method::Get, &uri, None).into_json::<Value>();
+  assert_eq!(seen(&admin()).unwrap()["pointers"]["live"], 1);
+  // The owner and a reader learn the limit, not how much of it is used.
+  for who in [&a, &reader()] {
+    let body = seen(who).unwrap();
+    assert_eq!(body["max_live_pointers"], 2);
+    assert!(body.get("pointers").is_none(), "{body}");
+  }
+  // A link that allows no pointers has no counts to show.
+  let plain = create_body(&w, &a, r#"{"url": "https://example.com/plain"}"#);
+  let uri = format!("/api/links/{}", plain["id"].as_str().unwrap());
+  let body: Value = w
+    .send(&admin(), Method::Get, &uri, None)
+    .into_json()
+    .unwrap();
+  assert!(body.get("pointers").is_none(), "{body}");
+}
+
+#[test]
+fn pointer_limits_are_checked_when_the_link_is_created() {
+  let w = world();
+  let a = alice();
+  let create = |body: &str| {
+    let res = w.send(&a, Method::Post, "/api/links", Some(body));
+    (res.status(), res.into_json::<Value>())
+  };
+  for bad in ["0", "-1", "65536"] {
+    for body in [limited(bad, "null"), limited("null", bad)] {
+      let (status, json) = create(&body);
+      assert_eq!(status, Status::BadRequest, "{body}");
+      let error = json.unwrap()["error"].as_str().unwrap().to_string();
+      assert!(error.contains("from 1 to 65535"), "{error}");
+    }
+  }
+  // Not a whole number at all: malformed, like any wrongly typed field.
+  for bad in ["1.5", "\"3\""] {
+    let (status, _) = create(&limited(bad, "null"));
+    assert_eq!(status, Status::UnprocessableEntity, "{bad}");
+  }
+  // A limit on a link that allows no pointers is a mistake, not a no-op.
+  for field in ["max_live_pointers", "max_total_pointers"] {
+    let body = format!(r#"{{"url": "https://example.com/x", "{field}": 2}}"#);
+    let (status, json) = create(&body);
+    assert_eq!(status, Status::BadRequest);
+    let error = json.unwrap()["error"].as_str().unwrap().to_string();
+    assert!(
+      error.contains(field) && error.contains("pointable"),
+      "{error}"
+    );
+  }
+  // The ends of the range, and a live limit above the total, are fine.
+  let (status, json) = create(&limited("65535", "1"));
+  assert_eq!(status, Status::Created);
+  let json = json.unwrap();
+  assert_eq!(json["max_live_pointers"], 65535);
+  assert_eq!(json["max_total_pointers"], 1);
+  // The tighter limit wins.
+  let old = json["id"].as_str().unwrap();
+  assert_eq!(point(&w, &admin(), old, "{}").0, Status::Created);
+  assert_eq!(
+    point(&w, &admin(), old, "{}").1["error"],
+    "this link has reached its limit of pointers"
+  );
+  assert!(
+    w.list(&a, "/api/links").len() == 1,
+    "refusals stored nothing"
+  );
+}
+
+#[test]
+fn the_server_sets_pointer_limits_when_the_creator_does_not() {
+  let w = world_with(lonkd::Settings {
+    max_live_pointers_default: Some(1),
+    max_total_pointers_default: Some(5),
+    ..lonkd::Settings::default()
+  });
+  let a = alice();
+  let url = r#""url": "https://example.com/d""#;
+  let defaulted = create_body(&w, &a, &format!(r#"{{{url}, "pointable": true}}"#));
+  assert_eq!(defaulted["max_live_pointers"], 1);
+  assert_eq!(defaulted["max_total_pointers"], 5);
+  // Stated values win, and null removes a limit the server would set.
+  let own = create_body(&w, &a, &limited("4", "null"));
+  assert_eq!(own["max_live_pointers"], 4);
+  assert!(own.get("max_total_pointers").is_none());
+  // A link that allows no pointers gets no limits, default or not.
+  let closed = create_body(&w, &a, &format!("{{{url}}}"));
+  assert!(closed.get("max_live_pointers").is_none());
+  assert!(closed.get("max_total_pointers").is_none());
+
+  let old = defaulted["id"].as_str().unwrap();
+  assert_eq!(point(&w, &admin(), old, "{}").0, Status::Created);
+  assert_eq!(point(&w, &admin(), old, "{}").0, Status::Conflict);
+  let unlimited = own["id"].as_str().unwrap();
+  for _ in 0..4 {
+    assert_eq!(point(&w, &admin(), unlimited, "{}").0, Status::Created);
+  }
+  assert_eq!(point(&w, &admin(), unlimited, "{}").0, Status::Conflict);
 }
 
 #[test]

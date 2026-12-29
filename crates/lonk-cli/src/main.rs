@@ -6,6 +6,7 @@ mod net;
 use args::{Cli, Cmd};
 use clap::Parser;
 use lonk_core::metadata::RefSetting;
+use lonk_core::types::PointerLimit;
 
 const EXIT_OK: i32 = 0;
 const EXIT_USAGE: i32 = 1;
@@ -35,6 +36,8 @@ fn run(cli: Cli) -> i32 {
       ref_param,
       no_ref,
       pointable,
+      max_live_pointers,
+      max_total_pointers,
     }) => {
       let profile = cli.profile.as_deref().unwrap_or("default");
       run_setup(
@@ -43,6 +46,7 @@ fn run(cli: Cli) -> i32 {
         expires.as_deref(),
         (ref_param.as_deref(), *no_ref),
         pointable.as_deref(),
+        (max_live_pointers.as_deref(), max_total_pointers.as_deref()),
         profile,
       )
     }
@@ -174,14 +178,59 @@ fn parse_metadata(raw: &str) -> Result<serde_json::Value, String> {
   Ok(value)
 }
 
+/// A pointer limit as typed: a number from 1 to 65535, or "none".
+fn parse_limit(flag: &str, raw: &str) -> Result<PointerLimit, String> {
+  let raw = raw.trim();
+  if raw.eq_ignore_ascii_case("none") {
+    return Ok(PointerLimit::Unlimited);
+  }
+  match raw.parse::<u16>() {
+    Ok(n) if n >= 1 => Ok(PointerLimit::Max(n.into())),
+    _ => Err(format!(
+      "{flag} takes a whole number from 1 to {} or none (got {raw:?})",
+      lonk_core::types::MAX_POINTER_LIMIT
+    )),
+  }
+}
+
+/// `lonk setup`'s form of the same: `Some(None)` for "server", which
+/// removes the profile's default.
+fn parse_limit_default(flag: &str, raw: Option<&str>) -> Result<Option<Option<String>>, String> {
+  let Some(raw) = raw.map(str::trim) else {
+    return Ok(None);
+  };
+  if raw.eq_ignore_ascii_case("server") {
+    return Ok(Some(None));
+  }
+  match parse_limit(flag, raw) {
+    Ok(PointerLimit::Unlimited) => Ok(Some(Some("none".to_string()))),
+    Ok(PointerLimit::Max(n)) => Ok(Some(Some(n.to_string()))),
+    Err(e) => Err(e.replace(" or none ", ", none or server ")),
+  }
+}
+
 fn run_setup(
   base_url: Option<String>,
   cacert: Option<&str>,
   expires: Option<&str>,
   ref_flags: (Option<&str>, bool),
   pointable: Option<&str>,
+  limit_flags: (Option<&str>, Option<&str>),
   profile: &str,
 ) -> i32 {
+  let limits = parse_limit_default("--max-live-pointers", limit_flags.0).and_then(|live| {
+    Ok((
+      live,
+      parse_limit_default("--max-total-pointers", limit_flags.1)?,
+    ))
+  });
+  let (live_default, total_default) = match limits {
+    Ok(limits) => limits,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
   // `Some(None)` hands the choice back to the server.
   let pointable = match pointable
     .map(|raw| raw.trim().to_ascii_lowercase())
@@ -214,7 +263,12 @@ fn run_setup(
   // Changing an option of an existing profile needs no URL.
   let existing = cfg.base_url(profile).map(str::to_string);
   let keep = existing.filter(|_| {
-    cacert.is_some() || expires.is_some() || ref_default.is_some() || pointable.is_some()
+    cacert.is_some()
+      || expires.is_some()
+      || ref_default.is_some()
+      || pointable.is_some()
+      || live_default.is_some()
+      || total_default.is_some()
   });
   let raw = match base_url.or(keep).or_else(prompt_base_url) {
     Some(url) => url,
@@ -263,13 +317,28 @@ fn run_setup(
     fresh.expires = cfg.profiles.get(profile).and_then(|p| p.expires.clone());
     fresh.ref_param = cfg.profiles.get(profile).and_then(|p| p.ref_param.clone());
     fresh.pointable = cfg.profiles.get(profile).and_then(|p| p.pointable);
+    if let Some(old) = cfg.profiles.get(profile) {
+      fresh.max_live_pointers = old.max_live_pointers.clone();
+      fresh.max_total_pointers = old.max_total_pointers.clone();
+    }
     cfg.profiles.insert(profile.to_string(), fresh);
     auth::forget_token(profile);
   }
   let mut default_expiry = None;
   let mut default_ref = None;
   let mut default_pointable = None;
+  let mut default_limits = (None, None);
   if let Some(entry) = cfg.profiles.get_mut(profile) {
+    if let Some(choice) = live_default {
+      entry.max_live_pointers = choice;
+    }
+    if let Some(choice) = total_default {
+      entry.max_total_pointers = choice;
+    }
+    default_limits = (
+      entry.max_live_pointers.clone(),
+      entry.max_total_pointers.clone(),
+    );
     match ref_default {
       Some(RefSetting::On(false)) => entry.ref_param = None,
       Some(choice) => entry.ref_param = Some(choice),
@@ -309,6 +378,16 @@ fn run_setup(
     Some(true) => eprintln!("new links allow pointers unless --no-pointable is given"),
     Some(false) => eprintln!("new links do not allow pointers unless --pointable is given"),
     None => {}
+  }
+  for (limit, what) in [
+    (default_limits.0, "live at once"),
+    (default_limits.1, "in total"),
+  ] {
+    match limit.as_deref() {
+      Some("none") => eprintln!("links made pointable here allow any number of pointers {what}"),
+      Some(n) => eprintln!("links made pointable here allow at most {n} pointer(s) {what}"),
+      None => {}
+    }
   }
   EXIT_OK
 }
@@ -384,6 +463,27 @@ fn run_shorten(cli: &Cli) -> i32 {
     }
   };
 
+  let asked_limits = cli
+    .max_live_pointers
+    .as_deref()
+    .map(|raw| parse_limit("--max-live-pointers", raw))
+    .transpose()
+    .and_then(|live| {
+      let total = cli
+        .max_total_pointers
+        .as_deref()
+        .map(|raw| parse_limit("--max-total-pointers", raw))
+        .transpose()?;
+      Ok((live, total))
+    });
+  let (asked_live, asked_total) = match asked_limits {
+    Ok(limits) => limits,
+    Err(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
+
   // 4. resolve the server (and login, if any) from the profile
   let target = match resolve_target(cli.profile.as_deref()) {
     Ok(t) => t,
@@ -414,16 +514,44 @@ fn run_shorten(cli: &Cli) -> i32 {
     },
   }
   .filter(|choice| *choice != RefSetting::On(false));
+  // 5c. pointers. A limit given as a number asks for a pointable link.
+  let entry = profile_entry(cli.profile.as_deref().unwrap_or("default"));
+  let limit_given = |limit: Option<PointerLimit>| matches!(limit, Some(PointerLimit::Max(_)));
+  // The flag, else the profile, else (None) whatever the server defaults to.
+  let pointable = match (cli.pointable, cli.no_pointable) {
+    (true, _) => Some(true),
+    (_, true) => Some(false),
+    _ if limit_given(asked_live) || limit_given(asked_total) => Some(true),
+    _ => entry.as_ref().and_then(|p| p.pointable),
+  };
+  // The profile's limits go only with a link this command makes pointable:
+  // the server refuses a limit on a link that is not.
+  let profile_limit = |flag: &str, saved: Option<&String>| match saved {
+    Some(raw) if pointable == Some(true) => parse_limit(flag, raw)
+      .map(Some)
+      .map_err(|e| format!("the profile has a bad default: {e}")),
+    _ => Ok(None),
+  };
+  let limits = entry.as_ref().map_or(Ok((None, None)), |p| {
+    Ok((
+      profile_limit("max_live_pointers", p.max_live_pointers.as_ref())?,
+      profile_limit("max_total_pointers", p.max_total_pointers.as_ref())?,
+    ))
+  });
+  let (profile_live, profile_total): (Option<PointerLimit>, Option<PointerLimit>) = match limits {
+    Ok(limits) => limits,
+    Err::<_, String>(e) => {
+      eprintln!("{e}");
+      return EXIT_USAGE;
+    }
+  };
   let extras = LinkExtras {
     expires_in,
     metadata,
     ref_param,
-    // The flag, else the profile, else (None) whatever the server defaults to.
-    pointable: match (cli.pointable, cli.no_pointable) {
-      (true, _) => Some(true),
-      (_, true) => Some(false),
-      _ => profile_entry(cli.profile.as_deref().unwrap_or("default")).and_then(|p| p.pointable),
-    },
+    pointable,
+    max_live_pointers: asked_live.or(profile_live),
+    max_total_pointers: asked_total.or(profile_total),
   };
 
   // 6. shorten in input order, fail fast
@@ -694,6 +822,9 @@ struct LinkExtras {
   ref_param: Option<RefSetting>,
   /// `None` leaves it to the server's default.
   pointable: Option<bool>,
+  /// Likewise.
+  max_live_pointers: Option<PointerLimit>,
+  max_total_pointers: Option<PointerLimit>,
 }
 
 /// POST one url; Ok(full short url), Err((exit code, message)).
@@ -711,6 +842,8 @@ fn shorten_one(
     metadata: extras.metadata.clone(),
     ref_param: extras.ref_param.clone(),
     pointable: extras.pointable,
+    max_live_pointers: extras.max_live_pointers,
+    max_total_pointers: extras.max_total_pointers,
   })
   .map_err(|e| (EXIT_USAGE, e.to_string()))?;
   let resp =
@@ -744,6 +877,20 @@ fn shorten_one(
     return Err((
       EXIT_NETWORK,
       format!("the server does not support pointers; {short} was created and does not allow them"),
+    ));
+  }
+  let dropped = |asked: Option<PointerLimit>, stored: Option<u16>| {
+    matches!(asked, Some(PointerLimit::Max(_))) && stored.is_none()
+  };
+  if dropped(extras.max_live_pointers, body.max_live_pointers)
+    || dropped(extras.max_total_pointers, body.max_total_pointers)
+  {
+    return Err((
+      EXIT_NETWORK,
+      format!(
+        "the server does not support pointer limits; {short} was created and allows any \
+         number of pointers"
+      ),
     ));
   }
   Ok(short)

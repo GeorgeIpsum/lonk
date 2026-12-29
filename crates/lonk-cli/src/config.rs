@@ -43,6 +43,13 @@ pub struct Profile {
   /// default decides.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub pointable: Option<bool>,
+  /// Pointer limits for links this profile makes pointable, unless
+  /// `--max-live-pointers`/`--max-total-pointers` says otherwise: a number
+  /// as text, or "none" for no limit. Absent: the server's default decides.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_live_pointers: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_total_pointers: Option<String>,
 }
 
 impl Profile {
@@ -58,6 +65,8 @@ impl Profile {
       expires: None,
       ref_param: None,
       pointable: None,
+      max_live_pointers: None,
+      max_total_pointers: None,
     }
   }
 
@@ -131,6 +140,8 @@ mod tests {
         expires: Some("30d".into()),
         ref_param: Some(lonk_core::metadata::RefSetting::Name("via".into())),
         pointable: Some(false),
+        max_live_pointers: Some("3".into()),
+        max_total_pointers: Some("none".into()),
       },
     );
     cfg.save(&path).unwrap();

@@ -25,6 +25,8 @@ single SQLite file.
 | `LONK_METADATA_MAX_BYTES` | Largest [metadata](#metadata) one link may carry, in bytes of compact JSON. From `2` to `524288`; `lonkd` exits at startup on anything else. | `16384` |
 | `LONK_REF_PARAM`   | Name of the query parameter a link created with `"ref": true` adds to its destination (see [Telling the destination which link was used](#telling-the-destination-which-link-was-used)). | `lonk` |
 | `LONK_POINTABLE_DEFAULT` | Whether a link created without a `pointable` member allows [pointers](#post-apilinksidpointers): `true` or `false`. | `false` |
+| `LONK_MAX_LIVE_POINTERS_DEFAULT` | The most pointers a pointable link may have live at once, when its creator does not say (see [Pointer limits](#pointer-limits)). From `1` to `65535`. | unset (no limit) |
+| `LONK_MAX_TOTAL_POINTERS_DEFAULT` | Likewise for the most pointers ever made for it, live or not. | unset (no limit) |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
@@ -68,7 +70,8 @@ Body: `{"url": "<http(s) url>", "headers": [["Name", "value"], ...], "expires_in
 [Expiry](#expiry) below). Two more optional members, `metadata` and `ref`,
 are covered under [Metadata](#metadata) and
 [Telling the destination which link was used](#telling-the-destination-which-link-was-used),
-and `pointable` under [Pointers](#post-apilinksidpointers).
+and `pointable`, `max_live_pointers` and `max_total_pointers` under
+[Pointers](#post-apilinksidpointers).
 
 Without headers:
 
@@ -284,7 +287,9 @@ One link with its [metadata](#metadata). Needs
 ```
 
 `metadata`, `ref`, `expires_at` and `expired` are absent when they do not
-apply. The response carries `Cache-Control: no-store`.
+apply. For a link that allows pointers, an admin also gets
+`"pointers": {"live": 1, "total": 4}` (see
+[Pointer limits](#pointer-limits)). The response carries `Cache-Control: no-store`.
 
 | Caller | Sees |
 | --- | --- |
@@ -339,6 +344,52 @@ POST /api/links/k3TqW0z/pointers
 Since a pointer brings an expired destination back, a creator who wants an
 expiry to be final should leave `pointable` off (and the server default
 off).
+
+#### Pointer limits
+
+A link that allows pointers can bound them in two ways, both set when the
+link is created and never changed:
+
+```json
+{"url": "https://example.com/a", "pointable": true, "max_live_pointers": 1, "max_total_pointers": 10}
+```
+
+| Member | Limits | A slot comes back when |
+| --- | --- | --- |
+| `max_live_pointers` | pointers that exist and have not expired | a pointer expires or is deleted |
+| `max_total_pointers` | pointers ever made, live or not | never |
+
+- **Values:** a whole number from `1` to `65535`, or `null` for no limit.
+  Left out, the server's `LONK_MAX_LIVE_POINTERS_DEFAULT` or
+  `LONK_MAX_TOTAL_POINTERS_DEFAULT` applies, and unset those mean no
+  limit. A number outside the range is `400`; so is either member on a
+  link that is not pointable. Anything that is not a whole number or
+  `null` is `422`, like any wrongly typed member.
+- **Either, both or neither.** A live limit above the total limit is
+  accepted; the tighter one decides.
+- **The whole family counts.** A pointer copies both limits, and a pointer
+  made from a pointer counts against the original's, so pointing at a
+  pointer does not get around them. They go on applying after the
+  original is deleted.
+- **Refusals** are `409`: `{"error":"this link has reached its limit of
+  pointers"}` (total; checked first) or `{"error":"this link has reached
+  its limit of live pointers"}`. A refused request does not use up a slot.
+- **What each limit is for.** The live limit bounds how many short URLs
+  reach the destination at once; an admin can free a slot by deleting a
+  pointer. The total limit bounds how many times the link can be refreshed
+  at all: once it is reached, nobody can bring the destination back.
+- **Reading them.** A link with limits carries `max_live_pointers` and
+  `max_total_pointers` in create, list and lookup responses. An admin
+  looking a pointable link up also gets `"pointers": {"live": n, "total":
+  n}` for its family; owners and readers do not.
+- **The total cannot be reset.** A pointer made by mistake has used a slot
+  even if it is deleted at once. The count is dropped only when the
+  original and every pointer to it are gone. Pointers deleted before the
+  server was upgraded to count them are not included.
+
+Every pointer stores its own copy of the link's metadata and headers, so
+the limits also bound how much disk one link's family can take: up to
+65535 times `LONK_METADATA_MAX_BYTES` with no tighter limit set.
 
 ### `GET /<id>/status`
 

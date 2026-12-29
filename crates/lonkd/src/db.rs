@@ -1,4 +1,4 @@
-use lonk_core::types::{LinkDetail, LinkSummary};
+use lonk_core::types::{LinkDetail, LinkSummary, PointerCounts};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
 use std::sync::Mutex;
@@ -65,6 +65,26 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 5 {
+    // 5: limits on a link's pointers (NULL, as on every existing row, is
+    // no limit), and a count per original of the pointers ever made. The
+    // count cannot come from the rows, since deleted pointers are gone;
+    // it starts from the pointers that exist now.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN max_live_pointers INTEGER;
+       ALTER TABLE links ADD COLUMN max_total_pointers INTEGER;
+       CREATE INDEX links_points_to ON links(points_to, expires_at);
+       CREATE TABLE pointer_families (
+         root TEXT PRIMARY KEY,
+         made INTEGER NOT NULL
+       );
+       INSERT INTO pointer_families (root, made)
+         SELECT points_to, COUNT(*) FROM links WHERE points_to IS NOT NULL GROUP BY points_to;
+       PRAGMA user_version = 5;
+       COMMIT;",
+    )?;
+  }
   Ok(())
 }
 
@@ -102,6 +122,24 @@ pub struct Extras<'a> {
   pub metadata: Option<&'a str>,
   pub ref_param: Option<&'a str>,
   pub pointable: bool,
+  /// `None` is no limit.
+  pub max_live_pointers: Option<u16>,
+  pub max_total_pointers: Option<u16>,
+}
+
+/// What became of an attempt to create a pointer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pointed {
+  Made,
+  /// The new slug is in use; try another.
+  IdTaken,
+  /// No such target.
+  Missing,
+  NotPointable,
+  /// As many live pointers as the original allows.
+  LiveLimit,
+  /// As many pointers as the original allows have been made.
+  TotalLimit,
 }
 
 // Matches rows that still redirect; ?N is the current time.
@@ -155,11 +193,14 @@ impl Db {
     extras: Extras<'_>,
   ) -> rusqlite::Result<bool> {
     let conn = self.0.lock().unwrap();
+    // A slug that still names a family of pointers is not given out again,
+    // even after the original it named is deleted.
     let n = conn.execute(
       "INSERT OR IGNORE INTO links
          (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param,
-          pointable)
-       VALUES (?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+          pointable, max_live_pointers, max_total_pointers)
+       SELECT ?1, ?2, datetime('now'), ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
+       WHERE NOT EXISTS (SELECT 1 FROM pointer_families WHERE root = ?1)",
       rusqlite::params![
         id,
         url,
@@ -169,7 +210,9 @@ impl Db {
         extras.expires_at,
         extras.metadata,
         extras.ref_param,
-        extras.pointable
+        extras.pointable,
+        extras.max_live_pointers,
+        extras.max_total_pointers
       ],
     )?;
     Ok(n == 1)
@@ -177,27 +220,83 @@ impl Db {
 
   /// Create `id` as a pointer to `target`: a copy of everything the target
   /// carries except its owner and expiry, taken now, so it no longer
-  /// depends on the target. A pointer to a pointer records the original.
-  /// Returns Ok(false) if `id` is taken, or `target` is missing or does not
-  /// allow pointers.
+  /// depends on the target. A pointer to a pointer records the original,
+  /// and the original's limits count every pointer in that family.
   pub fn insert_pointer(
     &self,
     id: &str,
     target: &str,
     owner: Owner<'_>,
     expires_at: Option<i64>,
-  ) -> rusqlite::Result<bool> {
-    let conn = self.0.lock().unwrap();
-    let n = conn.execute(
+  ) -> rusqlite::Result<Pointed> {
+    let mut conn = self.0.lock().unwrap();
+    // One write transaction: the checks and the insert cannot be split by
+    // another writer, so the last slot is given out once.
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let found = tx
+      .query_row(
+        "SELECT pointable, max_live_pointers, max_total_pointers, COALESCE(points_to, id)
+         FROM links WHERE id = ?1",
+        [target],
+        |row| {
+          Ok((
+            row.get::<_, bool>(0)?,
+            row.get::<_, Option<i64>>(1)?,
+            row.get::<_, Option<i64>>(2)?,
+            row.get::<_, String>(3)?,
+          ))
+        },
+      )
+      .optional()?;
+    let Some((pointable, max_live, max_total, root)) = found else {
+      return Ok(Pointed::Missing);
+    };
+    if !pointable {
+      return Ok(Pointed::NotPointable);
+    }
+    // The total first: it is the limit that cannot be waited out.
+    let counts = counts(&tx, &root)?;
+    if max_total.is_some_and(|max| counts.total >= max as u64) {
+      return Ok(Pointed::TotalLimit);
+    }
+    if max_live.is_some_and(|max| counts.live >= max as u64) {
+      return Ok(Pointed::LiveLimit);
+    }
+    let n = tx.execute(
       "INSERT OR IGNORE INTO links
          (id, url, created_at, headers, owner_sub, owner_client, expires_at, metadata, ref_param,
-          pointable, points_to)
+          pointable, points_to, max_live_pointers, max_total_pointers)
        SELECT ?1, url, datetime('now'), headers, ?2, ?3, ?4, metadata, ref_param,
-              pointable, COALESCE(points_to, id)
-       FROM links WHERE id = ?5 AND pointable = 1",
-      rusqlite::params![id, owner.sub, owner.client, expires_at, target],
+              pointable, ?6, max_live_pointers, max_total_pointers
+       FROM links
+       WHERE id = ?5 AND NOT EXISTS (SELECT 1 FROM pointer_families WHERE root = ?1)",
+      rusqlite::params![id, owner.sub, owner.client, expires_at, target, root],
     )?;
-    Ok(n == 1)
+    if n != 1 {
+      return Ok(Pointed::IdTaken);
+    }
+    tx.execute(
+      "INSERT INTO pointer_families (root, made) VALUES (?1, 1)
+       ON CONFLICT(root) DO UPDATE SET made = made + 1",
+      [&root],
+    )?;
+    tx.commit()?;
+    Ok(Pointed::Made)
+  }
+
+  /// How many pointers the family of link `id` has: `id`'s own if it is an
+  /// original, its original's if it is a pointer. `None` if there is no
+  /// such link.
+  pub fn pointer_counts(&self, id: &str) -> rusqlite::Result<Option<PointerCounts>> {
+    let conn = self.0.lock().unwrap();
+    let root: Option<String> = conn
+      .query_row(
+        "SELECT COALESCE(points_to, id) FROM links WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+      )
+      .optional()?;
+    root.map(|root| counts(&conn, &root)).transpose()
   }
 
   /// One link with its metadata, expired or not. The only query that reads
@@ -208,14 +307,16 @@ impl Db {
     conn
       .query_row(
         "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
-                pointable, points_to, metadata
+                pointable, points_to, max_live_pointers, max_total_pointers, metadata
          FROM links WHERE id = ?1",
         [id],
         |row| {
-          let metadata: Option<String> = row.get(10)?;
+          let metadata: Option<String> = row.get(12)?;
           Ok(LinkDetail {
             link: summary(row, now)?,
             metadata: metadata.and_then(|json| serde_json::from_str(&json).ok()),
+            // For the route to fill in, for the callers who may see it.
+            pointers: None,
           })
         },
       )
@@ -255,7 +356,7 @@ impl Db {
     let conn = self.0.lock().unwrap();
     let mut stmt = conn.prepare(
       "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
-              pointable, points_to
+              pointable, points_to, max_live_pointers, max_total_pointers
        FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
@@ -270,8 +371,28 @@ impl Db {
 
   /// Returns Ok(false) if there was no such link.
   pub fn delete(&self, id: &str) -> rusqlite::Result<bool> {
-    let conn = self.0.lock().unwrap();
-    Ok(conn.execute("DELETE FROM links WHERE id = ?1", [id])? == 1)
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let root: Option<String> = tx
+      .query_row(
+        "SELECT COALESCE(points_to, id) FROM links WHERE id = ?1",
+        [id],
+        |row| row.get(0),
+      )
+      .optional()?;
+    let Some(root) = root else {
+      return Ok(false);
+    };
+    tx.execute("DELETE FROM links WHERE id = ?1", [id])?;
+    // The count of pointers made outlives each pointer, but not the whole
+    // family: with nothing left to point at, it has nothing left to limit.
+    tx.execute(
+      "DELETE FROM pointer_families
+       WHERE root = ?1 AND NOT EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
+      [&root],
+    )?;
+    tx.commit()?;
+    Ok(true)
   }
 
   /// The destination of a link that still redirects.
@@ -308,8 +429,32 @@ impl Db {
   }
 }
 
+/// Live and ever-made pointers of the original with slug `root`.
+fn counts(conn: &Connection, root: &str) -> rusqlite::Result<PointerCounts> {
+  let live: i64 = conn.query_row(
+    concat!(
+      "SELECT COUNT(*) FROM links WHERE points_to = ?1 AND ",
+      live!(2)
+    ),
+    rusqlite::params![root, now()],
+    |row| row.get(0),
+  )?;
+  let made: Option<i64> = conn
+    .query_row(
+      "SELECT made FROM pointer_families WHERE root = ?1",
+      [root],
+      |row| row.get(0),
+    )
+    .optional()?;
+  Ok(PointerCounts {
+    live: live as u64,
+    total: made.unwrap_or(0) as u64,
+  })
+}
+
 /// A row selected as `id, url, created_at, headers, owner_sub, owner_client,
-/// expires_at, ref_param, pointable, points_to`.
+/// expires_at, ref_param, pointable, points_to, max_live_pointers,
+/// max_total_pointers`.
 fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
   let expires_at: Option<i64> = row.get(6)?;
   Ok(LinkSummary {
@@ -324,6 +469,8 @@ fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
     ref_param: row.get(7)?,
     pointable: row.get(8)?,
     points_to: row.get(9)?,
+    max_live_pointers: row.get(10)?,
+    max_total_pointers: row.get(11)?,
   })
 }
 
@@ -448,7 +595,7 @@ mod tests {
         .unwrap()
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-      assert_eq!(version, 4);
+      assert_eq!(version, 5);
     }
     let db = Db::open(path).unwrap();
     assert!(db
@@ -587,7 +734,7 @@ mod tests {
       expires_at: Some(now() - 1),
       metadata: Some(r#"{"order":7}"#),
       ref_param: Some("src"),
-      pointable: false,
+      ..Extras::default()
     };
     db.insert_with("m000001", "https://a.example/", "[]", Some(ALICE), extras)
       .unwrap();
@@ -618,6 +765,7 @@ mod tests {
       metadata: Some(r#"{"order":7}"#),
       ref_param: Some("src"),
       pointable: true,
+      ..Extras::default()
     };
     let headers = r#"[["X-Demo","x"]]"#;
     db.insert_with(
@@ -632,11 +780,12 @@ mod tests {
       .unwrap();
     assert_eq!(db.get_link("orig001").unwrap(), None, "expired");
 
-    assert!(db.insert_pointer("ptr0001", "orig001", BOB, None).unwrap());
+    let point = |id: &str, target: &str| db.insert_pointer(id, target, BOB, None).unwrap();
+    assert_eq!(point("ptr0001", "orig001"), Pointed::Made);
     // Not without the target's consent, not to nothing, not over a taken slug.
-    assert!(!db.insert_pointer("ptr0002", "closed1", BOB, None).unwrap());
-    assert!(!db.insert_pointer("ptr0002", "nosuch1", BOB, None).unwrap());
-    assert!(!db.insert_pointer("closed1", "orig001", BOB, None).unwrap());
+    assert_eq!(point("ptr0002", "closed1"), Pointed::NotPointable);
+    assert_eq!(point("ptr0002", "nosuch1"), Pointed::Missing);
+    assert_eq!(point("closed1", "orig001"), Pointed::IdTaken);
 
     let target = db.get_link("ptr0001").unwrap().unwrap();
     assert_eq!(target.url, "https://a.example/");
@@ -651,15 +800,176 @@ mod tests {
 
     // A pointer to a pointer records the original, and none of them needs
     // the original to still exist.
-    assert!(db
-      .insert_pointer("ptr0003", "ptr0001", ALICE, Some(now() + 60))
-      .unwrap());
+    assert_eq!(
+      db.insert_pointer("ptr0003", "ptr0001", ALICE, Some(now() + 60))
+        .unwrap(),
+      Pointed::Made
+    );
     assert!(db.delete("orig001").unwrap());
     assert!(db.delete("ptr0001").unwrap());
     let last = db.get_detail("ptr0003").unwrap().unwrap();
     assert_eq!(last.link.points_to.as_deref(), Some("orig001"));
     assert_eq!(last.metadata, Some(serde_json::json!({"order": 7})));
     assert!(db.get_link("ptr0003").unwrap().is_some());
+  }
+
+  /// A pointable link with the given limits.
+  fn limited(db: &Db, id: &str, live: Option<u16>, total: Option<u16>) {
+    let extras = Extras {
+      pointable: true,
+      max_live_pointers: live,
+      max_total_pointers: total,
+      ..Extras::default()
+    };
+    assert!(db
+      .insert_with(id, "https://a.example/", "[]", Some(ALICE), extras)
+      .unwrap());
+  }
+
+  fn counts_of(db: &Db, id: &str) -> (u64, u64) {
+    let c = db.pointer_counts(id).unwrap().unwrap();
+    (c.live, c.total)
+  }
+
+  #[test]
+  fn the_live_limit_counts_pointers_that_still_redirect() {
+    let db = Db::open(":memory:").unwrap();
+    limited(&db, "orig001", Some(2), None);
+    let point = |id: &str, target: &str, expires_at: Option<i64>| {
+      db.insert_pointer(id, target, BOB, expires_at).unwrap()
+    };
+    assert_eq!(point("ptr0001", "orig001", None), Pointed::Made);
+    // A pointer of a pointer uses the original's second slot.
+    assert_eq!(point("ptr0002", "ptr0001", None), Pointed::Made);
+    let second = db.get_detail("ptr0002").unwrap().unwrap().link;
+    assert_eq!(second.max_live_pointers, Some(2));
+    assert_eq!(second.max_total_pointers, None);
+    // Full, whichever member is pointed at.
+    for target in ["orig001", "ptr0001", "ptr0002"] {
+      assert_eq!(point("ptr0003", target, None), Pointed::LiveLimit);
+    }
+    assert_eq!(
+      counts_of(&db, "orig001"),
+      (2, 2),
+      "a refusal counts for nothing"
+    );
+
+    // Deleting a pointer frees a slot; one that has expired never held one.
+    assert!(db.delete("ptr0001").unwrap());
+    assert_eq!(point("ptr0003", "orig001", Some(now() - 1)), Pointed::Made);
+    assert_eq!(point("ptr0004", "orig001", None), Pointed::Made);
+    assert_eq!(point("ptr0005", "orig001", None), Pointed::LiveLimit);
+    assert_eq!(counts_of(&db, "ptr0004"), (2, 4));
+
+    // The limit outlives the original.
+    assert!(db.delete("orig001").unwrap());
+    assert_eq!(point("ptr0005", "ptr0004", None), Pointed::LiveLimit);
+    assert!(db.delete("ptr0002").unwrap());
+    assert_eq!(point("ptr0005", "ptr0004", None), Pointed::Made);
+    assert_eq!(
+      db.get_detail("ptr0005")
+        .unwrap()
+        .unwrap()
+        .link
+        .points_to
+        .as_deref(),
+      Some("orig001")
+    );
+  }
+
+  #[test]
+  fn the_total_limit_counts_every_pointer_ever_made() {
+    let db = Db::open(":memory:").unwrap();
+    limited(&db, "orig001", None, Some(2));
+    let point = |id: &str, target: &str, expires_at: Option<i64>| {
+      db.insert_pointer(id, target, BOB, expires_at).unwrap()
+    };
+    assert_eq!(counts_of(&db, "orig001"), (0, 0));
+    assert_eq!(point("ptr0001", "orig001", Some(now() - 1)), Pointed::Made);
+    assert_eq!(point("ptr0002", "ptr0001", None), Pointed::Made);
+    assert_eq!(point("ptr0003", "orig001", None), Pointed::TotalLimit);
+    // Neither expiry nor deletion gives a slot back.
+    assert!(db.delete("ptr0001").unwrap());
+    assert!(db.delete("ptr0002").unwrap());
+    assert_eq!(counts_of(&db, "orig001"), (0, 2));
+    assert_eq!(point("ptr0003", "orig001", None), Pointed::TotalLimit);
+    assert_eq!(counts_of(&db, "orig001"), (0, 2));
+    assert_eq!(db.pointer_counts("nosuch1").unwrap(), None);
+  }
+
+  #[test]
+  fn with_both_limits_the_total_is_reported_first_and_no_limit_means_none() {
+    let db = Db::open(":memory:").unwrap();
+    limited(&db, "both001", Some(1), Some(1));
+    limited(&db, "free001", None, None);
+    let point = |id: &str, target: &str| db.insert_pointer(id, target, BOB, None).unwrap();
+    assert_eq!(point("ptr0001", "both001"), Pointed::Made);
+    assert_eq!(point("ptr0002", "both001"), Pointed::TotalLimit);
+    for n in 0..20 {
+      assert_eq!(point(&format!("free1{n:02}"), "free001"), Pointed::Made);
+    }
+    assert_eq!(counts_of(&db, "free001"), (20, 20));
+    // One family's count is not another's.
+    assert_eq!(counts_of(&db, "both001"), (1, 1));
+  }
+
+  #[test]
+  fn a_slug_that_names_a_family_is_not_given_out_again() {
+    let db = Db::open(":memory:").unwrap();
+    limited(&db, "orig001", None, Some(1));
+    limited(&db, "other01", None, None);
+    let point = |id: &str, target: &str| db.insert_pointer(id, target, BOB, None).unwrap();
+    assert_eq!(point("ptr0001", "orig001"), Pointed::Made);
+    assert!(db.delete("orig001").unwrap());
+    // While a pointer remains, the original's slug stays reserved: a new
+    // link there would inherit the family and its spent limit.
+    assert!(!db
+      .insert("orig001", "https://b.example/", "[]", None, None)
+      .unwrap());
+    assert_eq!(point("orig001", "other01"), Pointed::IdTaken);
+    // With the last member gone the family is forgotten and the slug is free.
+    assert!(db.delete("ptr0001").unwrap());
+    assert!(!db.delete("ptr0001").unwrap());
+    limited(&db, "orig001", None, Some(1));
+    assert_eq!(counts_of(&db, "orig001"), (0, 0));
+    assert_eq!(point("ptr0002", "orig001"), Pointed::Made);
+  }
+
+  #[test]
+  fn migration_counts_the_pointers_that_already_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v4.db");
+    let path = path.to_str().unwrap();
+    {
+      // The schema as of version 4, with one original and two pointers.
+      let conn = Connection::open(path).unwrap();
+      conn
+        .execute_batch(
+          "CREATE TABLE links (
+             id TEXT PRIMARY KEY, url TEXT NOT NULL, created_at TEXT NOT NULL,
+             headers TEXT NOT NULL DEFAULT '[]', owner_sub TEXT, owner_client TEXT,
+             expires_at INTEGER, metadata TEXT, ref_param TEXT,
+             pointable INTEGER NOT NULL DEFAULT 0, points_to TEXT);
+           INSERT INTO links (id, url, created_at, pointable, points_to) VALUES
+             ('orig001', 'https://a.example/', '2026-01-01 00:00:00', 1, NULL),
+             ('ptr0001', 'https://a.example/', '2026-01-02 00:00:00', 1, 'orig001'),
+             ('ptr0002', 'https://a.example/', '2026-01-03 00:00:00', 1, 'orig001');
+           PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+    let db = Db::open(path).unwrap();
+    assert_eq!(counts_of(&db, "orig001"), (2, 2));
+    let original = db.get_detail("orig001").unwrap().unwrap().link;
+    assert_eq!(
+      (original.max_live_pointers, original.max_total_pointers),
+      (None, None)
+    );
+    assert_eq!(
+      db.insert_pointer("ptr0003", "ptr0002", BOB, None).unwrap(),
+      Pointed::Made
+    );
+    assert_eq!(counts_of(&db, "ptr0001"), (3, 3));
   }
 
   #[test]

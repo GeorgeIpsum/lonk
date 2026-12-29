@@ -1,7 +1,8 @@
 # Limits on the number of pointers per link
 
-Status: design only, not built. Extends
-`2026-12-28-link-pointers-design.md`.
+Status: built on branch `feat/pointer-limits` (stacked on
+`feat/link-pointers`). Extends `2026-12-28-link-pointers-design.md`.
+Differences from the design are under [As built](#as-built).
 
 ## Goal
 
@@ -159,6 +160,32 @@ shared copy is reference-counted; not proposed here.
 - A limit does not change what a pointer discloses: the notes in the
   pointers design about metadata and copied headers still apply to each
   one.
+
+## As built
+
+- **`null` stays** (decided): no limit, stated explicitly. Absent with no
+  server default is also no limit.
+- **Wrongly typed values are `422`, not `400`.** A number outside 1 to
+  65535 gets `400` and a message naming the range. A fraction, a string
+  or a boolean fails when the body is parsed, as any wrongly typed member
+  does, and gets the server's usual `422`.
+- **`null` on a link that is not pointable is accepted** and stores
+  nothing; only a number there is refused.
+- **Server defaults are skipped for a link that is not pointable**, so
+  setting them does not make every plain link's creation fail.
+- **CLI profile limits** are stored as text (`"3"` or `"none"`) and sent
+  only with a link the command itself makes pointable (a flag, or the
+  profile's `--pointable yes`). With the profile on `--pointable server`
+  the CLI cannot know whether the link will be pointable, so it leaves
+  the limits to the server too.
+- **`--max-live-pointers none` does not imply `--pointable`**; a number
+  does.
+- **The web UI** shows "1 live of 3, 2 made (no limit)" and replaces the
+  **Create pointer** button with the reason at a limit. The server still
+  decides.
+- **Enforcement** is a transaction with the checks as separate
+  statements, not one `INSERT ... SELECT` with the count in its `WHERE`,
+  so that each refusal can say which limit it was.
 
 ## Testing
 
