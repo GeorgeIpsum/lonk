@@ -13,5 +13,5 @@ jsonwebtoken = "9"
 ring = "0.17"
 base64 = "0.23"
 serde_json = "1"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
 url = "2"
