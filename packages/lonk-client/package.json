@@ -8,5 +8,5 @@
   },
   "files": ["dist"],
   "scripts": { "build": "tsc" },
-  "devDependencies": { "typescript": "~7.0.2" }
+  "devDependencies": { "typescript": "~7.1.2" }
 }
