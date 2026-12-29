@@ -1,11 +1,32 @@
 use lonk_core::types::{AuditEntry, LinkDetail, LinkSummary, PointerCounts, VisitCounts};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The one connection, shared: a clone is another handle to it.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db(Arc<Mutex<Connection>>, Arc<Hooks>);
+
+/// Whether changes are queued for the webhook, and with what.
+#[derive(Default)]
+struct Hooks {
+  on: AtomicBool,
+  metadata: AtomicBool,
+}
+
+/// One queued webhook delivery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivery {
+  pub id: i64,
+  pub event: String,
+  /// The JSON to send, exactly as it will be signed.
+  pub body: String,
+  /// Failed tries so far.
+  pub attempts: u32,
+  /// Unix seconds.
+  pub created_at: i64,
+}
 
 /// Who created a link: the issuer's subject id and the OAuth client used.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,7 +44,7 @@ pub enum ListFilter<'a> {
 }
 
 /// The `PRAGMA user_version` of a fully migrated database.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -131,6 +152,87 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 9 {
+    // 9: changes waiting to be sent to the webhook, and whether a link's
+    // expiry has been announced. Links already expired count as announced,
+    // so switching webhooks on does not replay the past.
+    conn.execute_batch(
+      "BEGIN;
+       CREATE TABLE webhook_outbox (
+         id          INTEGER PRIMARY KEY,
+         event       TEXT NOT NULL,
+         body        TEXT NOT NULL,
+         attempts    INTEGER NOT NULL DEFAULT 0,
+         next_try_at INTEGER NOT NULL,
+         created_at  INTEGER NOT NULL
+       );
+       ALTER TABLE links ADD COLUMN expiry_announced INTEGER NOT NULL DEFAULT 0;
+       UPDATE links SET expiry_announced = 1
+         WHERE expires_at IS NOT NULL AND expires_at <= CAST(strftime('%s', 'now') AS INTEGER);
+       PRAGMA user_version = 9;
+       COMMIT;",
+    )?;
+  }
+  Ok(())
+}
+
+/// A link as a webhook event describes it, or `None` if webhooks are off
+/// or there is no such link. Never the destination or its headers.
+fn snapshot(
+  conn: &Connection,
+  hooks: &Hooks,
+  id: &str,
+) -> rusqlite::Result<Option<serde_json::Value>> {
+  if !hooks.on.load(Ordering::Relaxed) {
+    return Ok(None);
+  }
+  let with_metadata = hooks.metadata.load(Ordering::Relaxed);
+  conn
+    .query_row(
+      "SELECT owner_sub, owner_client, expires_at, points_to, metadata FROM links WHERE id = ?1",
+      [id],
+      |row| {
+        let mut link = serde_json::json!({
+          "id": id,
+          "owner_sub": row.get::<_, Option<String>>(0)?,
+          "owner_client": row.get::<_, Option<String>>(1)?,
+          "expires_at": row.get::<_, Option<i64>>(2)?.map(lonk_core::expiry::format_utc),
+          "points_to": row.get::<_, Option<String>>(3)?,
+        });
+        if with_metadata {
+          let metadata: Option<String> = row.get(4)?;
+          link["metadata"] = metadata
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or(serde_json::Value::Null);
+        }
+        Ok(link)
+      },
+    )
+    .optional()
+}
+
+/// Queue a webhook event, as part of the change it reports. `link` is its
+/// `snapshot`; with none (webhooks off) nothing is queued.
+fn announce(
+  conn: &Connection,
+  event: &str,
+  link: Option<serde_json::Value>,
+  actor: Option<Owner<'_>>,
+) -> rusqlite::Result<()> {
+  let Some(link) = link else {
+    return Ok(());
+  };
+  let now = now();
+  let body = serde_json::json!({
+    "event": event,
+    "at": lonk_core::expiry::format_utc(now),
+    "link": link,
+    "actor": actor.map(|a| serde_json::json!({ "sub": a.sub, "client": a.client })),
+  });
+  conn.execute(
+    "INSERT INTO webhook_outbox (event, body, next_try_at, created_at) VALUES (?1, ?2, ?3, ?3)",
+    rusqlite::params![event, body.to_string(), now],
+  )?;
   Ok(())
 }
 
@@ -264,7 +366,7 @@ impl Db {
       [],
     )?;
     migrate(&conn)?;
-    Ok(Db(Arc::new(Mutex::new(conn))))
+    Ok(Db(Arc::new(Mutex::new(conn)), Arc::new(Hooks::default())))
   }
 
   /// Returns Ok(false) if `id` already exists. `headers_json` is a JSON array
@@ -344,6 +446,7 @@ impl Db {
       return Ok(Created::IdTaken);
     }
     record(&tx, owner, "link.create", Some(id), None)?;
+    announce(&tx, "link.created", snapshot(&tx, &self.1, id)?, owner)?;
     tx.commit()?;
     Ok(Created::Made)
   }
@@ -421,6 +524,12 @@ impl Db {
       "pointer.create",
       Some(id),
       Some(serde_json::json!({ "points_to": target })),
+    )?;
+    announce(
+      &tx,
+      "pointer.created",
+      snapshot(&tx, &self.1, id)?,
+      Some(owner),
     )?;
     tx.commit()?;
     Ok(Pointed::Made)
@@ -548,6 +657,8 @@ impl Db {
         Some(id),
         others(owner.flatten(), actor),
       )?;
+      let event = if on { "link.enabled" } else { "link.disabled" };
+      announce(&tx, event, snapshot(&tx, &self.1, id)?, Some(actor))?;
     }
     tx.commit()?;
     Ok(n == 1)
@@ -567,6 +678,7 @@ impl Db {
     let Some((root, owner)) = found else {
       return Ok(false);
     };
+    announce(&tx, "link.deleted", snapshot(&tx, &self.1, id)?, actor)?;
     remove(&tx, id, &root)?;
     if let Some(actor) = actor {
       record(
@@ -606,6 +718,7 @@ impl Db {
     };
     if !dry_run && !due.is_empty() {
       for (id, root) in &due {
+        announce(&tx, "link.purged", snapshot(&tx, &self.1, id)?, None)?;
         remove(&tx, id, root)?;
       }
       record(
@@ -618,6 +731,73 @@ impl Db {
       tx.commit()?;
     }
     Ok(due.into_iter().map(|(id, _)| id).collect())
+  }
+
+  /// Queue changes for the webhook from now on. `metadata`: whether events
+  /// carry each link's metadata.
+  pub fn enable_webhooks(&self, metadata: bool) {
+    self.1.metadata.store(metadata, Ordering::Relaxed);
+    self.1.on.store(true, Ordering::Relaxed);
+  }
+
+  /// Announce links that have expired since the last call: one
+  /// `link.expired` event each, at most `limit`. Expiry is not a change
+  /// anyone makes, so it is found by looking. Links are marked as announced
+  /// whether or not webhooks are on, so switching them on replays nothing.
+  pub fn announce_expired(&self, limit: u32) -> rusqlite::Result<usize> {
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let due: Vec<String> = {
+      let mut stmt = tx.prepare(
+        "SELECT id FROM links
+         WHERE expiry_announced = 0 AND expires_at IS NOT NULL AND expires_at <= ?1
+         ORDER BY expires_at LIMIT ?2",
+      )?;
+      let rows = stmt.query_map(rusqlite::params![now(), limit], |row| row.get(0))?;
+      rows.collect::<rusqlite::Result<_>>()?
+    };
+    for id in &due {
+      announce(&tx, "link.expired", snapshot(&tx, &self.1, id)?, None)?;
+      tx.execute("UPDATE links SET expiry_announced = 1 WHERE id = ?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(due.len())
+  }
+
+  /// Queued webhook deliveries that are due, oldest first.
+  pub fn due_webhooks(&self, limit: u32) -> rusqlite::Result<Vec<Delivery>> {
+    let conn = self.0.lock().unwrap();
+    let mut stmt = conn.prepare(
+      "SELECT id, event, body, attempts, created_at FROM webhook_outbox
+       WHERE next_try_at <= ?1 ORDER BY id LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![now(), limit], |row| {
+      Ok(Delivery {
+        id: row.get(0)?,
+        event: row.get(1)?,
+        body: row.get(2)?,
+        attempts: row.get(3)?,
+        created_at: row.get(4)?,
+      })
+    })?;
+    rows.collect()
+  }
+
+  /// A delivery was accepted, or is given up on: forget it.
+  pub fn webhook_done(&self, id: i64) -> rusqlite::Result<()> {
+    let conn = self.0.lock().unwrap();
+    conn.execute("DELETE FROM webhook_outbox WHERE id = ?1", [id])?;
+    Ok(())
+  }
+
+  /// A delivery failed: try again `wait_secs` from now.
+  pub fn webhook_failed(&self, id: i64, wait_secs: i64) -> rusqlite::Result<()> {
+    let conn = self.0.lock().unwrap();
+    conn.execute(
+      "UPDATE webhook_outbox SET attempts = attempts + 1, next_try_at = ?2 WHERE id = ?1",
+      rusqlite::params![id, now() + wait_secs],
+    )?;
+    Ok(())
   }
 
   /// The audit log, newest first. `before` is the id of the last entry of

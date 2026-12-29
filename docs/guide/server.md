@@ -31,6 +31,9 @@ single SQLite file.
 | `LONK_MAX_LINKS_PER_OWNER` | The most unexpired links one owner may have (see [Quotas and rate limits](#quotas-and-rate-limits)). | unset (no limit) |
 | `LONK_CREATE_RATE` | How fast one owner may create links: `N/sec`, `N/min`, `N/hour` or `N/day`, e.g. `30/min`. | unset (no limit) |
 | `LONK_PURGE_EXPIRED_AFTER` | Delete links this long after they expire, e.g. `30d` (see [Cleaning up expired links](#cleaning-up-expired-links)). | unset (keep them) |
+| `LONK_WEBHOOK_URL` | Where to `POST` an event for each change to a link (see [Webhooks](#webhooks)). | unset (no webhook) |
+| `LONK_WEBHOOK_SECRET` | The shared secret that signs each event. At least 16 characters; required with `LONK_WEBHOOK_URL`. | unset |
+| `LONK_WEBHOOK_METADATA` | `true` to include each link's [metadata](#metadata) in its events. | `false` |
 | `LONK_AUDIT_RETENTION_DAYS` | Days to keep [audit log](#get-apiaudit) entries; older ones are dropped at startup and then hourly. From `1` to `36500`. | unset (keep all) |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
@@ -573,6 +576,74 @@ anyone else), and only with [authentication](auth.md#calling-the-api) on.
   [`LONK_AUDIT_RETENTION_DAYS`](#environment-variables) is set.
 - **Auth off.** There is no caller to name, so nothing is recorded and the
   route answers `404`.
+
+### Webhooks
+
+With `LONK_WEBHOOK_URL` and `LONK_WEBHOOK_SECRET` set, the server sends
+one `POST` to that URL for each change to a link, so a backend can react
+without polling. There is one target, set by whoever runs the server;
+callers cannot register their own.
+
+```
+POST /lonk-events HTTP/1.1
+Content-Type: application/json
+Lonk-Event: link.created
+Lonk-Delivery: 41
+Lonk-Signature: t=1793957470,v1=5f8b…
+
+{"event":"link.created","at":"2026-11-05 09:31:10","link":{"id":"k3TqW0z","owner_sub":"…","owner_client":"build-server","expires_at":null,"points_to":null},"actor":{"sub":"…","client":"build-server"}}
+```
+
+| `event` | Sent when |
+| --- | --- |
+| `link.created` | a link is created |
+| `pointer.created` | an admin creates a pointer; `link.points_to` names the original |
+| `link.disabled`, `link.enabled` | a link's state actually changes |
+| `link.deleted` | a link is deleted; `link` describes it as it was |
+| `link.expired` | a link's expiry has passed |
+| `link.purged` | the server [deletes an expired link](#cleaning-up-expired-links) |
+
+- **The body.** `event`, `at` (UTC), `link` (`id`, `owner_sub`,
+  `owner_client`, `expires_at`, `points_to`) and `actor` (`sub`, `client`).
+  `actor` is `null` for what the server does itself (`link.expired`,
+  `link.purged`) and with auth off, where owners are `null` too. The
+  destination and its response headers are never sent.
+- **Metadata.** Left out unless `LONK_WEBHOOK_METADATA=true`, which adds
+  `link.metadata`. Metadata is otherwise readable only by a link's owner,
+  admins and `lonk-reader` clients, so switch it on only for a receiver
+  you would give that role.
+- **Checking the signature.** `Lonk-Signature` is `t=<unix seconds>,
+  v1=<hex>`, where the hex is HMAC-SHA256 of `<t>.<body>` keyed with the
+  secret. Recompute it over the raw body, compare in constant time, and
+  refuse a `t` more than a few minutes old to rule out replays:
+
+  ```js
+  import { createHmac, timingSafeEqual } from 'node:crypto';
+
+  function verified(secret, header, rawBody) {
+    const { t, v1 } = Object.fromEntries(header.split(',').map((part) => part.split('=')));
+    const expected = createHmac('sha256', secret).update(`${t}.${rawBody}`).digest('hex');
+    const fresh = Math.abs(Date.now() / 1000 - Number(t)) < 300;
+    return fresh && v1?.length === expected.length && timingSafeEqual(Buffer.from(v1), Buffer.from(expected));
+  }
+  ```
+
+- **Delivery.** An event is queued in the same database transaction as
+  its change, then sent within a few seconds, in order. Any `2xx` answer
+  accepts it. Anything else (or no answer within 5 seconds) is retried
+  after 30 seconds, 2 minutes, 10 minutes and then hourly, for 24 hours,
+  after which it is dropped and logged. Redirects are not followed.
+- **Duplicates and order.** A retry repeats the same `Lonk-Delivery`
+  number, so a receiver can ignore one it has already handled. A failing
+  event does not hold up later ones, so do not rely on strict order after
+  a failure.
+- **`link.expired` is late.** Expiry is noticed by an hourly check, so the
+  event can arrive up to an hour after the link stopped working. Links
+  that had already expired when webhooks were first available are not
+  announced.
+- **Switching it off** stops queueing. Events already queued stay in the
+  database and are sent if the webhook is configured again within their
+  24 hours.
 
 ### `GET /<id>/status`
 

@@ -13,6 +13,7 @@ lonk-core = { path = "../lonk-core" }
 lonkd-auth = { path = "../lonkd-auth" }
 ureq = { version = "2", features = ["json"] }
 rust-embed = "8"
+sha2 = "0.11"
 
 [dev-dependencies]
 lonkd-auth = { path = "../lonkd-auth", features = ["test-util"] }
