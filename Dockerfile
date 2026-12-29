@@ -1,5 +1,5 @@
 # --- web UI ---
-FROM node:22-slim AS web
+FROM node:26-slim AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/lonk-client/package.json packages/lonk-client/
