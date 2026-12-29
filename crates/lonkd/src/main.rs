@@ -35,6 +35,8 @@ async fn main() {
       }
     }
     Some("purge") => lonkd::admin::purge(&db_path(), &args[1..], settings().purge_expired_after),
+    Some("export") => lonkd::admin::export(&db_path(), &args[1..], &mut std::io::stdout().lock()),
+    Some("import") => lonkd::admin::import(&db_path(), &args[1..]),
     Some("-h" | "--help" | "help") => {
       println!("{}", lonkd::admin::USAGE);
       0

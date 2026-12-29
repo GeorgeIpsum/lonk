@@ -800,6 +800,181 @@ impl Db {
     Ok(())
   }
 
+  /// Everything needed to rebuild the links elsewhere: one JSON object per
+  /// link (`"type": "link"`, in creation order) and per pointer family
+  /// (`"type": "family"`). The audit log and queued webhooks are not part
+  /// of it. Recorded in the audit log, since it copies every owner's
+  /// destinations and metadata.
+  pub fn export(&self) -> rusqlite::Result<Vec<serde_json::Value>> {
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn.transaction()?;
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    {
+      let mut stmt = tx.prepare(&format!(
+        "SELECT {} FROM links ORDER BY rowid",
+        EXPORT_COLUMNS.join(", ")
+      ))?;
+      let mut rows = stmt.query([])?;
+      while let Some(row) = rows.next()? {
+        let mut link = serde_json::Map::new();
+        link.insert("type".into(), "link".into());
+        for (i, name) in EXPORT_COLUMNS.iter().enumerate() {
+          let value = match row.get_ref(i)? {
+            rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+            rusqlite::types::ValueRef::Integer(n) => n.into(),
+            rusqlite::types::ValueRef::Text(text) => {
+              let text = String::from_utf8_lossy(text);
+              // Stored as JSON text; exported as the JSON it is.
+              if JSON_COLUMNS.contains(name) {
+                serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+              } else {
+                text.into_owned().into()
+              }
+            }
+            _ => serde_json::Value::Null,
+          };
+          link.insert((*name).into(), value);
+        }
+        out.push(link.into());
+      }
+    }
+    let links = out.len();
+    {
+      let mut stmt = tx.prepare("SELECT root, made FROM pointer_families ORDER BY root")?;
+      let rows = stmt.query_map([], |row| {
+        Ok(serde_json::json!({
+          "type": "family",
+          "root": row.get::<_, String>(0)?,
+          "made": row.get::<_, i64>(1)?,
+        }))
+      })?;
+      for family in rows {
+        out.push(family?);
+      }
+    }
+    record(
+      &tx,
+      Some(SYSTEM),
+      "links.export",
+      None,
+      Some(serde_json::json!({ "count": links })),
+    )?;
+    tx.commit()?;
+    Ok(out)
+  }
+
+  /// Add exported `rows` to this database, all or none. A link whose slug
+  /// is in use here (by a link, or by a family of pointers) is a conflict:
+  /// with `skip` it is left out and counted, otherwise the import fails.
+  /// Slugs, owners, times, counts and state are kept as exported.
+  pub fn import(&self, rows: &[serde_json::Value], skip: bool) -> Result<Imported, String> {
+    let fail = |e: rusqlite::Error| format!("database error: {e}");
+    let mut conn = self.0.lock().unwrap();
+    let tx = conn
+      .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+      .map_err(fail)?;
+    let mut done = Imported::default();
+    for (n, row) in rows.iter().enumerate() {
+      let at = |why: &str| format!("record {}: {why}", n + 1);
+      match row["type"].as_str() {
+        Some("link") => {
+          let id = row["id"]
+            .as_str()
+            .ok_or_else(|| at("a link without an id"))?;
+          let plain = !id.is_empty()
+            && id.len() <= lonk_core::MAX_SLUG_LEN
+            && id
+              .bytes()
+              .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+          if !plain {
+            return Err(at(&format!("{id:?} is not a slug")));
+          }
+          let url = row["url"]
+            .as_str()
+            .ok_or_else(|| at("a link without a url"))?;
+          lonk_core::validate_url(url).map_err(|e| at(&format!("{id}: {e}")))?;
+          if !row["created_at"].is_string() || !row["headers"].is_array() {
+            return Err(at(&format!("{id}: created_at or headers is missing")));
+          }
+          let taken: bool = tx
+            .query_row(
+              "SELECT EXISTS (SELECT 1 FROM links WHERE id = ?1)
+                   OR EXISTS (SELECT 1 FROM pointer_families WHERE root = ?1)",
+              [id],
+              |r| r.get(0),
+            )
+            .map_err(fail)?;
+          if taken && skip {
+            done.skipped += 1;
+            continue;
+          }
+          if taken {
+            return Err(at(&format!(
+              "the slug {id} is already in use here (--on-conflict skip leaves such links out)"
+            )));
+          }
+          let values: Vec<rusqlite::types::Value> = EXPORT_COLUMNS
+            .iter()
+            .map(|name| match &row[*name] {
+              serde_json::Value::Null => rusqlite::types::Value::Null,
+              json if JSON_COLUMNS.contains(name) => rusqlite::types::Value::Text(json.to_string()),
+              serde_json::Value::String(text) => rusqlite::types::Value::Text(text.clone()),
+              serde_json::Value::Bool(b) => rusqlite::types::Value::Integer(i64::from(*b)),
+              other => rusqlite::types::Value::Integer(other.as_i64().unwrap_or(0)),
+            })
+            .collect();
+          // Columns that cannot be NULL fall back to their defaults when
+          // the export is from a version that did not have them.
+          let sql = format!(
+            "INSERT INTO links ({}) VALUES ({})",
+            EXPORT_COLUMNS.join(", "),
+            EXPORT_COLUMNS
+              .iter()
+              .enumerate()
+              .map(
+                |(i, name)| match NOT_NULL_DEFAULTS.iter().find(|(n, _)| n == name) {
+                  Some((_, default)) => format!("COALESCE(?{}, {default})", i + 1),
+                  None => format!("?{}", i + 1),
+                }
+              )
+              .collect::<Vec<_>>()
+              .join(", ")
+          );
+          tx.execute(&sql, rusqlite::params_from_iter(values))
+            .map_err(|e| at(&format!("{id}: {e}")))?;
+          done.links += 1;
+        }
+        Some("family") => {
+          let root = row["root"]
+            .as_str()
+            .ok_or_else(|| at("a family without a root"))?;
+          let made = row["made"]
+            .as_i64()
+            .ok_or_else(|| at("a family without a count"))?;
+          // Kept only if a member came with it; a skipped family's count
+          // stays whatever this database already has.
+          tx.execute(
+            "INSERT OR IGNORE INTO pointer_families (root, made)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM links WHERE id = ?1 OR points_to = ?1)",
+            rusqlite::params![root, made],
+          )
+          .map_err(fail)?;
+        }
+        _ => return Err(at("neither a link nor a family")),
+      }
+    }
+    record(
+      &tx,
+      Some(SYSTEM),
+      "links.import",
+      None,
+      Some(serde_json::json!({ "count": done.links, "skipped": done.skipped })),
+    )
+    .map_err(fail)?;
+    tx.commit().map_err(fail)?;
+    Ok(done)
+  }
+
   /// The audit log, newest first. `before` is the id of the last entry of
   /// the previous page.
   pub fn audit(
@@ -928,6 +1103,45 @@ fn owned(conn: &Connection, sub: &str) -> rusqlite::Result<u64> {
     )
     .map(|n| n as u64)
 }
+
+/// What an import did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Imported {
+  pub links: usize,
+  /// Left out because their slug was in use.
+  pub skipped: usize,
+}
+
+/// The columns of `links` an export carries: all of them.
+const EXPORT_COLUMNS: &[&str] = &[
+  "id",
+  "url",
+  "created_at",
+  "headers",
+  "owner_sub",
+  "owner_client",
+  "expires_at",
+  "metadata",
+  "ref_param",
+  "pointable",
+  "points_to",
+  "max_live_pointers",
+  "max_total_pointers",
+  "visits",
+  "last_visited_at",
+  "disabled_at",
+  "disabled_by",
+  "expiry_announced",
+];
+/// Those of them that hold JSON text.
+const JSON_COLUMNS: &[&str] = &["headers", "metadata"];
+/// Those of them that cannot be NULL, with what a missing value becomes.
+const NOT_NULL_DEFAULTS: &[(&str, &str)] = &[
+  ("headers", "'[]'"),
+  ("pointable", "0"),
+  ("visits", "0"),
+  ("expiry_announced", "0"),
+];
 
 /// The actor of what the server does by itself.
 pub const SYSTEM: Owner<'static> = Owner {
