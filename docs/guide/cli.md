@@ -491,6 +491,26 @@ your own links (any link, for an admin). If an admin disabled your link,
 only an admin can enable it. See
 [the API reference](server.md#post-apilinksiddisable-and-enable).
 
+## `audit`
+
+```bash
+lonk audit                       # the 100 most recent changes
+lonk audit --link Ab3dEf9        # one link's history
+lonk audit --action link.delete --limit 20
+```
+
+For admins: the server's [audit log](server.md#get-apiaudit), newest
+first, one change per line and tab-separated: time (UTC), action, slug,
+the client that made the change, and any detail as JSON (`-` if none).
+
+```
+2026-11-05 09:31:10	link.delete	k3TqW0z	ops	{"owner":"…"}
+2026-11-05 09:12:44	link.create	k3TqW0z	build-server	-
+```
+
+`--actor <sub>` keeps one person's or machine's changes. Without the admin
+role the server's refusal is printed, exit `1`.
+
 ## Exit codes
 
 | Code | Meaning |

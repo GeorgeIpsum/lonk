@@ -21,6 +21,9 @@ pub struct Settings {
   pub max_total_pointers_default: Option<u16>,
   /// Who may choose a link's slug.
   pub custom_slugs: SlugPolicy,
+  /// Audit entries older than this many days are dropped. `None` keeps
+  /// them all.
+  pub audit_retention_days: Option<u32>,
 }
 
 /// Who may choose the slug of a link they create, instead of getting a
@@ -55,6 +58,7 @@ impl Default for Settings {
       max_live_pointers_default: None,
       max_total_pointers_default: None,
       custom_slugs: SlugPolicy::default(),
+      audit_retention_days: None,
     }
   }
 }
@@ -106,6 +110,16 @@ impl Settings {
         }
       };
     }
+    if let Some(raw) = get("LONK_AUDIT_RETENTION_DAYS").filter(|raw| !raw.trim().is_empty()) {
+      settings.audit_retention_days = match raw.trim().parse::<u32>() {
+        Ok(days) if (1..=36500).contains(&days) => Some(days),
+        _ => {
+          return Err(format!(
+            "LONK_AUDIT_RETENTION_DAYS must be a number of days from 1 to 36500 (got {raw:?})"
+          ))
+        }
+      };
+    }
     Ok(settings)
   }
 }
@@ -125,6 +139,30 @@ fn limit_default(get: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Op
       lonk_core::types::MAX_POINTER_LIMIT
     )),
   }
+}
+
+/// What the server tidies up by itself. Run at startup and then hourly.
+pub fn housekeep(db: &db::Db, settings: &Settings) {
+  if let Some(days) = settings.audit_retention_days {
+    if let Err(e) = db.trim_audit(i64::from(days) * 86_400) {
+      eprintln!("lonkd: could not trim the audit log: {e}");
+    }
+  }
+}
+
+fn housekeeping(db: db::Db, settings: Settings) -> rocket::fairing::AdHoc {
+  rocket::fairing::AdHoc::on_liftoff("housekeeping", move |_| {
+    Box::pin(async move {
+      rocket::tokio::spawn(async move {
+        let mut tick = rocket::tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+          tick.tick().await;
+          let (db, settings) = (db.clone(), settings.clone());
+          let _ = rocket::tokio::task::spawn_blocking(move || housekeep(&db, &settings)).await;
+        }
+      });
+    })
+  })
 }
 
 /// `auth: None` leaves the API open, exactly as before auth existed.
@@ -151,6 +189,7 @@ pub fn rocket_app_with(
     );
   }
   rocket
+    .attach(housekeeping(db.clone(), settings.clone()))
     .manage(db)
     .manage(Auth(auth))
     .manage(settings)
@@ -167,6 +206,7 @@ pub fn rocket_app_with(
         routes::auth_metadata,
         routes::follow_link,
         routes::peek_link,
+        routes::audit_log,
         routes::disable_link,
         routes::enable_link,
         routes::qr_svg,
@@ -254,6 +294,16 @@ mod tests {
       assert_eq!(settings.custom_slugs, policy);
     }
     assert!(from(&[("LONK_CUSTOM_SLUGS", "everyone")]).is_err());
+    assert_eq!(Settings::default().audit_retention_days, None);
+    let kept = from(&[("LONK_AUDIT_RETENTION_DAYS", "90")]).unwrap();
+    assert_eq!(kept.audit_retention_days, Some(90));
+    assert_eq!(
+      from(&[("LONK_AUDIT_RETENTION_DAYS", "")])
+        .unwrap()
+        .audit_retention_days,
+      None
+    );
+    assert!(from(&[("LONK_AUDIT_RETENTION_DAYS", "0")]).is_err());
     assert!(!SlugPolicy::Admin.allows(None) && SlugPolicy::User.allows(None));
     assert!(!Settings::default().pointable_default);
     assert!(

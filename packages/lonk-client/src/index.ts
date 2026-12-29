@@ -170,6 +170,33 @@ export interface PointerCounts {
   total: number;
 }
 
+/** One change recorded by the server, from `auditLog`. */
+export interface AuditEntry {
+  /** Increases with time; pass the last one seen as `before` for the next page. */
+  id: number;
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. */
+  at: string;
+  actor_sub: string;
+  actor_client: string;
+  /** `link.create`, `link.delete`, `link.disable`, `link.enable` or `pointer.create`. */
+  action: string;
+  link_id?: string;
+  /** A few facts about the change; never a destination, headers or metadata. */
+  detail?: Record<string, unknown>;
+}
+
+export interface AuditOptions {
+  /** Only changes to the link with this slug. */
+  link?: string;
+  /** Only changes made by this `sub`. */
+  actor?: string;
+  action?: string;
+  /** The `id` of the last entry of the previous page. */
+  before?: number;
+  /** 1 to 500; the server's default is 100. */
+  limit?: number;
+}
+
 export interface ListLinksOptions {
   /** Every link, whoever owns it. Needs the `lonk-admin` role. */
   all?: boolean;
@@ -245,6 +272,11 @@ export interface LonkClient {
    * (409 otherwise).
    */
   createPointer(id: string, req?: CreatePointerRequest): Promise<LinkResponse>;
+  /**
+   * Who changed what, newest first. Admins only: rejects with status 403
+   * for anyone else, and 404 on a server with auth off.
+   */
+  auditLog(options?: AuditOptions): Promise<AuditEntry[]>;
   /** Delete one of the caller's links. Only on a server with auth on. */
   deleteLink(id: string): Promise<void>;
   /**
@@ -329,6 +361,14 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
     createPointer: (id, req = {}) =>
       authed<LinkResponse>('POST', `${base}/api/links/${encodeURIComponent(id)}/pointers`, req),
     whoami: () => authed<Whoami>('GET', `${base}/api/whoami`),
+    auditLog: (opts = {}) => {
+      const query = new URLSearchParams();
+      for (const [name, value] of Object.entries(opts)) {
+        if (value !== undefined) query.set(name, String(value));
+      }
+      const suffix = query.size > 0 ? `?${query}` : '';
+      return authed<AuditEntry[]>('GET', `${base}/api/audit${suffix}`);
+    },
     deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
     disableLink: (id) =>
       authed<void>('POST', `${base}/api/links/${encodeURIComponent(id)}/disable`),

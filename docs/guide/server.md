@@ -28,6 +28,7 @@ single SQLite file.
 | `LONK_MAX_LIVE_POINTERS_DEFAULT` | The most pointers a pointable link may have live at once, when its creator does not say (see [Pointer limits](#pointer-limits)). From `1` to `65535`. | unset (no limit) |
 | `LONK_MAX_TOTAL_POINTERS_DEFAULT` | Likewise for the most pointers ever made for it, live or not. | unset (no limit) |
 | `LONK_CUSTOM_SLUGS` | Who may [choose a link's slug](#choosing-the-slug): `off`, `admin` (only `lonk-admin`) or `user` (anyone who may create links). With auth off there are no admins, so `admin` means nobody. | `admin` |
+| `LONK_AUDIT_RETENTION_DAYS` | Days to keep [audit log](#get-apiaudit) entries; older ones are dropped at startup and then hourly. From `1` to `36500`. | unset (keep all) |
 | `ROCKET_ADDRESS`   | Address `lonkd` binds to.                                        | `127.0.0.1` |
 | `ROCKET_PORT`      | Port `lonkd` binds to.                                           | `8000` |
 
@@ -52,6 +53,7 @@ entirely.
 | `GET /api/links`     | The caller's links. Only when [authentication](auth.md) is on. |
 | `DELETE /api/links/<id>` | Delete a link. Only when authentication is on.          |
 | `POST /api/links/<id>/disable`, `/enable` | Switch a link off without deleting it, and back on. Only when authentication is on. |
+| `GET /api/audit` | Who changed what, for admins. Only when authentication is on. |
 | `GET /.well-known/oauth-protected-resource` | Which issuer to get tokens from. Only when authentication is on. |
 
 The examples below are against a server with authentication off. With it
@@ -478,6 +480,42 @@ POST /api/links/k3TqW0z/enable
 
 Use it to pull a link while you look into something. To remove a link for
 good, [delete it](auth.md#calling-the-api).
+
+### `GET /api/audit`
+
+The audit log: who changed what, newest first. Admins only (`403` for
+anyone else), and only with [authentication](auth.md#calling-the-api) on.
+
+```json
+[
+  {"id":41,"at":"2026-11-05 09:31:10","actor_sub":"…","actor_client":"ops","action":"link.delete","link_id":"k3TqW0z","detail":{"owner":"…"}},
+  {"id":40,"at":"2026-11-05 09:30:02","actor_sub":"…","actor_client":"ops","action":"pointer.create","link_id":"Zz9yXw8","detail":{"points_to":"k3TqW0z"}},
+  {"id":39,"at":"2026-11-05 09:12:44","actor_sub":"…","actor_client":"build-server","action":"link.create","link_id":"k3TqW0z"}
+]
+```
+
+| `action` | Recorded when | `detail` |
+| --- | --- | --- |
+| `link.create` | a link is created | none |
+| `pointer.create` | an admin creates a pointer | `points_to`: the link it was made from |
+| `link.disable`, `link.enable` | a link's state actually changes | `owner`, if it is not the actor's own link |
+| `link.delete` | a link is deleted | `owner`, if it is not the actor's own link |
+
+- **What is in it.** The time, the actor (`sub` and client), the action
+  and the slug. `detail.owner` is the owner's `sub`, or `null` for a link
+  with no owner. A link's destination, headers and metadata are never
+  written to the log, and reads (lookups, lists, visits) are not recorded.
+- **Filters.** `?link=<slug>`, `?actor=<sub>` and `?action=<action>`, in
+  any combination.
+- **Paging.** `?limit=` (1 to 500, default 100) and `?before=<id>` for
+  entries older than the one with that `id`.
+- **Consistency.** An entry is written in the same database transaction
+  as the change, so the log and the links cannot disagree. Entries outlive
+  the links they mention.
+- **Retention.** Everything is kept unless
+  [`LONK_AUDIT_RETENTION_DAYS`](#environment-variables) is set.
+- **Auth off.** There is no caller to name, so nothing is recorded and the
+  route answers `404`.
 
 ### `GET /<id>/status`
 

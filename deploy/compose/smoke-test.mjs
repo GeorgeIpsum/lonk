@@ -316,6 +316,17 @@ try {
   res = await fetch(`${LONK}/${tagged.id}`, { redirect: 'manual' });
   check('the enabled link redirects again', res.status === 303, `status ${res.status}`);
 
+  // Audit log: admins see who changed what; nothing a link carries is in it.
+  res = await api(otherKey, otherTok, 'GET', `/api/audit?link=${tagged.id}`);
+  const trail = res.status === 200 ? await res.json() : [];
+  check('an admin reads the audit log for a link',
+    trail.some((e) => e.action === 'link.create') && trail.some((e) => e.action === 'link.disable'),
+    `status ${res.status}, ${trail.length} entries`);
+  check('the log does not repeat destinations or metadata',
+    !JSON.stringify(trail).includes('example.com') && !JSON.stringify(trail).includes('order'));
+  res = await api(key, token, 'GET', '/api/audit');
+  check('a non-admin cannot read it', res.status === 403, `status ${res.status}`);
+
   // Custom slugs: by default an admin's to choose.
   const chosen = `smoke-${Date.now()}`;
   res = await api(key, token, 'POST', '/api/links', { url: 'https://example.com/slug', slug: chosen });
