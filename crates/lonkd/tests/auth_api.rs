@@ -1403,3 +1403,89 @@ fn the_server_decides_pointability_when_the_creator_does_not() {
   let target = opted_out["id"].as_str().unwrap();
   assert_eq!(point(&w, &admin(), target, "{}").0, Status::Conflict);
 }
+
+fn lookup(w: &World, who: &Caller, id: &str) -> Value {
+  let res = w.send(who, Method::Get, &format!("/api/links/{id}"), None);
+  assert_eq!(res.status(), Status::Ok, "{id}");
+  res.into_json().unwrap()
+}
+
+#[test]
+fn only_following_a_link_counts_as_a_visit() {
+  let w = world();
+  let id = w.create(&alice(), DEAD_URL);
+  let fresh = lookup(&w, &alice(), &id);
+  assert_eq!(fresh["visits"]["count"], 0);
+  assert!(fresh["visits"].get("last").is_none());
+
+  assert_eq!(followed(&w, &id).0, Status::SeeOther);
+  assert_eq!(followed(&w, &id).0, Status::SeeOther);
+  // None of these is someone following the link.
+  let head = w.client.head(format!("/{id}")).dispatch();
+  assert_eq!(head.status(), Status::SeeOther);
+  assert_eq!(head.headers().get_one("Location"), Some(DEAD_URL));
+  assert_eq!(
+    w.client.get(format!("/{id}/qr")).dispatch().status(),
+    Status::Ok
+  );
+  let status_uri = format!("/{id}/status");
+  assert_eq!(
+    w.send(&alice(), Method::Get, &status_uri, None).status(),
+    Status::Ok
+  );
+  assert_eq!(followed(&w, "nosuch1").0, Status::NotFound);
+
+  let seen = lookup(&w, &alice(), &id);
+  assert_eq!(seen["visits"]["count"], 2);
+  assert!(seen["visits"]["last"].as_str().unwrap().len() == 19);
+  let rows = w.list(&alice(), "/api/links");
+  assert_eq!(rows[0]["visits"]["count"], 2);
+}
+
+#[test]
+fn visits_are_for_the_owner_and_admins_and_an_expired_link_gets_none() {
+  let w = world();
+  let id = w.create(&alice(), DEAD_URL);
+  followed(&w, &id);
+  assert_eq!(lookup(&w, &admin(), &id)["visits"]["count"], 1);
+  assert!(lookup(&w, &reader(), &id).get("visits").is_none());
+
+  let gone = create_body(
+    &w,
+    &alice(),
+    r#"{"url": "https://example.com/x", "expires_in": 60}"#,
+  );
+  let gone = gone["id"].as_str().unwrap();
+  rusqlite::Connection::open(&w.db_path)
+    .unwrap()
+    .execute("UPDATE links SET expires_at = 1 WHERE id = ?1", [gone])
+    .unwrap();
+  assert_eq!(followed(&w, gone).0, Status::NotFound);
+  assert_eq!(lookup(&w, &alice(), gone)["visits"]["count"], 0);
+}
+
+#[test]
+fn an_admin_sees_the_visits_of_a_whole_family_of_pointers() {
+  let w = world();
+  let original = create_body(
+    &w,
+    &alice(),
+    r#"{"url": "https://example.com/f", "pointable": true}"#,
+  );
+  let original = original["id"].as_str().unwrap();
+  let (status, pointer) = point(&w, &admin(), original, "{}");
+  assert_eq!(status, Status::Created);
+  let pointer = pointer["id"].as_str().unwrap();
+  followed(&w, original);
+  followed(&w, pointer);
+  followed(&w, pointer);
+
+  let seen = lookup(&w, &admin(), pointer);
+  assert_eq!(seen["visits"]["count"], 2);
+  assert_eq!(seen["visits"]["family"], 3);
+  assert_eq!(lookup(&w, &admin(), original)["visits"]["family"], 3);
+  // The owner sees their own link's count and nothing about the others.
+  let own = lookup(&w, &alice(), original);
+  assert_eq!(own["visits"]["count"], 1);
+  assert!(own["visits"].get("family").is_none());
+}

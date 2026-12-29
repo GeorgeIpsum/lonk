@@ -175,6 +175,24 @@ pub struct LinkSummary {
   /// Absent: no limit.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub max_total_pointers: Option<u16>,
+  /// How often the link has been followed. Sent to the link's owner and to
+  /// admins; absent for anyone else, and from a server too old to count.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub visits: Option<VisitCounts>,
+}
+
+/// How often a link has been followed. A visit is a `GET` of the short
+/// link that redirected; nothing about the visitor is recorded.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct VisitCounts {
+  pub count: u64,
+  /// UTC, `YYYY-MM-DD HH:MM:SS`. Absent if never followed.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub last: Option<String>,
+  /// Visits to the link's original and all its pointers together. Sent to
+  /// admins only, on lookup of a link that allows pointers.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub family: Option<u64>,
 }
 
 /// `GET /api/whoami`: the caller as the server sees them.
@@ -228,6 +246,7 @@ mod tests {
       points_to: None,
       max_live_pointers: None,
       max_total_pointers: None,
+      visits: None,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));

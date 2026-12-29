@@ -264,6 +264,29 @@ content-length: 0
 
 Unknown ids return `404`: `{"error":"no such link"}`.
 
+#### Visit counts
+
+Each `GET` that redirects adds one to the link's visit count and records
+the time. That is all that is kept: nothing about the visitor (address,
+browser, referrer) is stored.
+
+- **What counts.** Only a `GET /<id>` that answered with the redirect.
+  `HEAD /<id>` gives the same answer without counting, since that is what
+  link checkers and previewers send. The QR code, the status check and
+  every `/api` route do not count, and neither does a request for a link
+  that has expired or does not exist.
+- **Who sees it.** The link's owner and admins, as
+  `"visits": {"count": 12, "last": "2026-11-05 09:30:00"}` in
+  [`GET /api/links`](auth.md#calling-the-api) rows and
+  [`GET /api/links/<id>`](#get-apilinksid). `last` is absent until the
+  first visit. A `lonk-reader` client is not sent `visits`.
+- **Pointers.** A [pointer](#post-apilinksidpointers) is its own link and
+  counts its own visits. An admin looking up a link that allows pointers
+  also gets `"family"`: the visits to the original and all its pointers
+  together.
+- **Auth off.** Visits are still counted, but both routes that report them
+  need authentication, so nothing shows them until it is switched on.
+
 ### `GET /<id>/qr`
 
 Returns `200` with `Content-Type: image/svg+xml` and an SVG QR code that
@@ -287,7 +310,7 @@ One link with its [metadata](#metadata). Needs
 ```
 
 `metadata`, `ref`, `expires_at` and `expired` are absent when they do not
-apply. For a link that allows pointers, an admin also gets
+apply. The owner and admins also get [`visits`](#visit-counts). For a link that allows pointers, an admin also gets
 `"pointers": {"live": 1, "total": 4}` (see
 [Pointer limits](#pointer-limits)). The response carries `Cache-Control: no-store`.
 

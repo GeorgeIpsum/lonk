@@ -104,6 +104,23 @@ export interface LinkSummary {
   max_live_pointers?: number;
   /** The most pointers to this link's original that may ever be made. Absent: no limit. */
   max_total_pointers?: number;
+  /** How often the link has been followed. Sent to its owner and to admins only. */
+  visits?: VisitCounts;
+}
+
+/**
+ * How often a link has been followed. A visit is a `GET` of the short link
+ * that redirected; nothing about the visitor is recorded.
+ */
+export interface VisitCounts {
+  count: number;
+  /** UTC, `YYYY-MM-DD HH:MM:SS`. Absent if never followed. */
+  last?: string;
+  /**
+   * Visits to the link's original and all its pointers together. Sent to
+   * admins only, by `getLink`, for a link that allows pointers.
+   */
+  family?: number;
 }
 
 /** The caller as the server sees them, from `whoami`. */

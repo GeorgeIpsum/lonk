@@ -259,18 +259,30 @@ impl<'r> FromParam<'r> for LinkId<'r> {
   }
 }
 
-#[rocket::get("/<id>")]
-pub fn follow_link(db: &State<Db>, id: LinkId<'_>) -> Result<RedirectWithHeaders, ApiError> {
-  match db.get_link(id.0).map_err(db_error)? {
+fn redirect(id: &str, target: Option<crate::db::Target>) -> Result<RedirectWithHeaders, ApiError> {
+  match target {
     Some(target) => Ok(RedirectWithHeaders {
       location: match &target.ref_param {
-        Some(name) => lonk_core::metadata::with_ref(&target.url, name, id.0),
+        Some(name) => lonk_core::metadata::with_ref(&target.url, name, id),
         None => target.url,
       },
       headers: target.headers,
     }),
-    None => Err(api_error(Status::NotFound, "no such link")),
+    None => Err(not_found()),
   }
+}
+
+/// Following a link. This, and nothing else, counts as a visit.
+#[rocket::get("/<id>")]
+pub fn follow_link(db: &State<Db>, id: LinkId<'_>) -> Result<RedirectWithHeaders, ApiError> {
+  redirect(id.0, db.visit(id.0).map_err(db_error)?)
+}
+
+/// The same answer as `GET`, without counting a visit: `HEAD` is what link
+/// previewers and checkers send, not people following the link.
+#[rocket::head("/<id>")]
+pub fn peek_link(db: &State<Db>, id: LinkId<'_>) -> Result<RedirectWithHeaders, ApiError> {
+  redirect(id.0, db.get_link(id.0).map_err(db_error)?)
 }
 
 #[rocket::get("/<id>/qr")]
@@ -450,6 +462,15 @@ pub fn get_link(
   // To a reader an expired link is gone, as it is to the public.
   if manages || (who.is_reader() && !detail.link.expired) {
     let mut detail = detail;
+    if !manages {
+      // How much a link is used is for whoever runs it, not for readers.
+      detail.link.visits = None;
+    }
+    if who.is_admin() && detail.link.pointable {
+      if let Some(visits) = &mut detail.link.visits {
+        visits.family = db.family_visits(id).map_err(db_error)?;
+      }
+    }
     // How much of a link's limits is used says something about links that
     // are not the owner's, so only an admin is told.
     if who.is_admin() && detail.link.pointable {
