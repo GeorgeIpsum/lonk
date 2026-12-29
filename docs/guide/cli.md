@@ -464,7 +464,7 @@ https://s.example.com/Ab3dEf9	https://example.com/first	2026-01-02 03:04:01	-
 ```
 
 A link past its expiry stays in the list with ` (expired)` after the time,
-until you `rm` it.
+until you `rm` it. A disabled link has ` (disabled)` there.
 
 - `--limit N` stops after `N` links (default 100).
 - `--all` lists every link on the server and `--owner <sub>` one owner's
@@ -475,6 +475,21 @@ until you `rm` it.
 each. A link that does not exist, or that belongs to someone else, is
 reported as `no such link: <slug>` and stops the run. Admins can delete
 anyone's links.
+
+## `disable` and `enable`
+
+```bash
+lonk disable Ab3dEf9      # stops redirecting; everything else is kept
+lonk enable Ab3dEf9
+```
+
+`disable` switches links off without deleting them: the short link answers
+as if it did not exist, while its destination, metadata, visit count and
+pointers stay. `enable` switches them back on. Both take slugs or short
+URLs, print `disabled <slug>` or `enabled <slug>` for each, and work on
+your own links (any link, for an admin). If an admin disabled your link,
+only an admin can enable it. See
+[the API reference](server.md#post-apilinksiddisable-and-enable).
 
 ## Exit codes
 

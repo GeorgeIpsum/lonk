@@ -21,7 +21,7 @@ pub enum ListFilter<'a> {
 }
 
 /// The `PRAGMA user_version` of a fully migrated database.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// Schema changes after the original `links` table, keyed by `PRAGMA user_version`.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
@@ -99,6 +99,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
        COMMIT;",
     )?;
   }
+  if version < 7 {
+    // 7: a link switched off without being deleted: when (unix seconds;
+    // NULL, as on every existing row, is not disabled) and by whom.
+    conn.execute_batch(
+      "BEGIN;
+       ALTER TABLE links ADD COLUMN disabled_at INTEGER;
+       ALTER TABLE links ADD COLUMN disabled_by TEXT;
+       PRAGMA user_version = 7;
+       COMMIT;",
+    )?;
+  }
   Ok(())
 }
 
@@ -116,6 +127,9 @@ pub struct Managed {
   /// `None` if unowned.
   pub owner_sub: Option<String>,
   pub expired: bool,
+  /// Who disabled it, if it is disabled.
+  pub disabled_by: Option<String>,
+  pub disabled: bool,
 }
 
 /// What following a link needs. Deliberately without metadata: no public
@@ -160,6 +174,14 @@ pub enum Pointed {
 macro_rules! live {
   ($n:literal) => {
     concat!("(expires_at IS NULL OR expires_at > ?", $n, ")")
+  };
+}
+
+// Matches rows that redirect: live, and not disabled. A disabled link is
+// still "live" where pointers are counted, or disabling one would free a slot.
+macro_rules! follows {
+  ($n:literal) => {
+    concat!(live!($n), " AND disabled_at IS NULL")
   };
 }
 
@@ -322,11 +344,11 @@ impl Db {
       .query_row(
         "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
                 pointable, points_to, max_live_pointers, max_total_pointers, visits,
-                last_visited_at, metadata
+                last_visited_at, disabled_at, metadata
          FROM links WHERE id = ?1",
         [id],
         |row| {
-          let metadata: Option<String> = row.get(14)?;
+          let metadata: Option<String> = row.get(15)?;
           Ok(LinkDetail {
             link: summary(row, now)?,
             metadata: metadata.and_then(|json| serde_json::from_str(&json).ok()),
@@ -343,13 +365,15 @@ impl Db {
     let conn = self.0.lock().unwrap();
     conn
       .query_row(
-        "SELECT url, owner_sub, expires_at FROM links WHERE id = ?1",
+        "SELECT url, owner_sub, expires_at, disabled_by, disabled_at FROM links WHERE id = ?1",
         [id],
         |row| {
           Ok(Managed {
             url: row.get(0)?,
             owner_sub: row.get(1)?,
             expired: row.get::<_, Option<i64>>(2)?.is_some_and(|at| at <= now()),
+            disabled_by: row.get(3)?,
+            disabled: row.get::<_, Option<i64>>(4)?.is_some(),
           })
         },
       )
@@ -372,7 +396,7 @@ impl Db {
     let mut stmt = conn.prepare(
       "SELECT id, url, created_at, headers, owner_sub, owner_client, expires_at, ref_param,
               pointable, points_to, max_live_pointers, max_total_pointers, visits,
-              last_visited_at
+              last_visited_at, disabled_at
        FROM links
        WHERE (?1 IS NULL OR owner_sub = ?1)
          AND (?2 IS NULL OR rowid < (SELECT rowid FROM links WHERE id = ?2))
@@ -383,6 +407,26 @@ impl Db {
       summary(row, now)
     })?;
     rows.collect()
+  }
+
+  /// Switch a link off (`by`: who is doing it) or back on (`None`).
+  /// Disabling a link that is already disabled keeps the first record of
+  /// when and by whom. Returns Ok(false) if there was no such link.
+  pub fn set_disabled(&self, id: &str, by: Option<&str>) -> rusqlite::Result<bool> {
+    let conn = self.0.lock().unwrap();
+    let n = match by {
+      Some(by) => conn.execute(
+        "UPDATE links SET disabled_by = COALESCE(disabled_by, ?2),
+                          disabled_at = COALESCE(disabled_at, ?3)
+         WHERE id = ?1",
+        rusqlite::params![id, by, now()],
+      )?,
+      None => conn.execute(
+        "UPDATE links SET disabled_at = NULL, disabled_by = NULL WHERE id = ?1",
+        [id],
+      )?,
+    };
+    Ok(n == 1)
   }
 
   /// Returns Ok(false) if there was no such link.
@@ -416,7 +460,7 @@ impl Db {
     let conn = self.0.lock().unwrap();
     conn
       .query_row(
-        concat!("SELECT url FROM links WHERE id = ?1 AND ", live!(2)),
+        concat!("SELECT url FROM links WHERE id = ?1 AND ", follows!(2)),
         rusqlite::params![id, now()],
         |row| row.get(0),
       )
@@ -446,7 +490,7 @@ impl Db {
       .query_row(
         concat!(
           "UPDATE links SET visits = visits + 1, last_visited_at = ?2 WHERE id = ?1 AND ",
-          live!(2),
+          follows!(2),
           " RETURNING url, headers, ref_param"
         ),
         rusqlite::params![id, now()],
@@ -468,7 +512,7 @@ impl Db {
       .query_row(
         concat!(
           "SELECT url, headers, ref_param FROM links WHERE id = ?1 AND ",
-          live!(2)
+          follows!(2)
         ),
         rusqlite::params![id, now()],
         |row| {
@@ -508,7 +552,7 @@ fn counts(conn: &Connection, root: &str) -> rusqlite::Result<PointerCounts> {
 
 /// A row selected as `id, url, created_at, headers, owner_sub, owner_client,
 /// expires_at, ref_param, pointable, points_to, max_live_pointers,
-/// max_total_pointers, visits, last_visited_at`.
+/// max_total_pointers, visits, last_visited_at, disabled_at`.
 fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
   let expires_at: Option<i64> = row.get(6)?;
   Ok(LinkSummary {
@@ -532,6 +576,7 @@ fn summary(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<LinkSummary> {
         .map(lonk_core::expiry::format_utc),
       family: None,
     }),
+    disabled: row.get::<_, Option<i64>>(14)?.is_some(),
   })
 }
 
@@ -648,6 +693,8 @@ mod tests {
           url: "https://old.example/".to_string(),
           owner_sub: None,
           expired: false,
+          disabled_by: None,
+          disabled: false,
         })
       );
       let version: i64 = db

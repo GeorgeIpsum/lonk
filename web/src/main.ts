@@ -208,6 +208,7 @@ function renderDetail(detail: LinkDetail): HTMLElement {
     list.append(...row('Expiry', detail.expired ? `Expired ${when}` : `Expires ${when}`));
   }
   if (detail.owner_client) list.append(...row('Created by', detail.owner_client));
+  if (detail.disabled) list.append(...row('State', 'Disabled: does not redirect'));
   if (detail.visits) list.append(...row('Visits', visitText(detail.visits)));
   if (detail.ref) list.append(...row('Adds to destination', `?${detail.ref}=${detail.id}`));
   for (const [name, value] of detail.headers ?? []) {
@@ -302,7 +303,29 @@ function renderLinks(list: LinkSummary[]) {
         });
         item.append(details);
       }
-      item.append(remove);
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.textContent = link.disabled ? 'Enable' : 'Disable';
+      toggle.setAttribute('aria-label', `${toggle.textContent} ${anchor.textContent}`);
+      toggle.addEventListener('click', async () => {
+        error.hidden = true;
+        toggle.disabled = true;
+        try {
+          await (link.disabled ? client.enableLink(link.id) : client.disableLink(link.id));
+          await refreshLinks();
+        } catch (err) {
+          toggle.disabled = false;
+          if (!sessionEnded(err)) showError(err);
+        }
+      });
+      if (link.disabled) {
+        const off = document.createElement('span');
+        off.className = 'off';
+        off.textContent = 'Disabled';
+        item.classList.add('disabled');
+        item.append(off);
+      }
+      item.append(toggle, remove);
       return item;
     }),
   );

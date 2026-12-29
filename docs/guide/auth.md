@@ -39,6 +39,7 @@ Auth is on when `LONK_OIDC_ISSUER` is set, and off otherwise.
 | `GET /<id>/status` | open | the link's owner, or an admin |
 | `GET /api/links` | 404 | the caller's links |
 | `DELETE /api/links/<id>` | 404 | the link's owner, or an admin |
+| `POST /api/links/<id>/disable`, `/enable` | 404 | the link's owner, or an admin |
 | `GET /<id>`, `GET /<id>/qr`, `POST /api/valid`, the web UI | open | open |
 | `GET /.well-known/oauth-protected-resource` | 404 | open |
 
@@ -308,7 +309,7 @@ realm with other applications does not hand their users link creation.
 
 | Role | The page shows |
 | --- | --- |
-| `lonk-user` | The form for creating links, and **Your links** with each link's [visit count](server.md#visit-counts) and a delete button. |
+| `lonk-user` | The form for creating links, and **Your links** with each link's [visit count](server.md#visit-counts), a **Disable**/**Enable** button and a delete button. |
 | `lonk-admin` | The same, plus: a **Custom slug** field on the form (shown to anyone the server [lets choose slugs](server.md#choosing-the-slug)); a **Details** button on each link that shows it in full, **including its visits and metadata**, with a **Create pointer** button if the link allows pointers and how many of its [pointer limits](server.md#pointer-limits) are used; a **Show everyone's links** switch that lists every link on the server with the client that made it; and **Look up a link** by slug or short URL. |
 | `lonk-reader` only | **Look up a link** and nothing else: no form and no list. A lookup shows the destination, dates, creator and `ref` parameter of any link that has not expired, and **not** its metadata. |
 
@@ -339,6 +340,8 @@ GET    /api/whoami                   the caller's sub, client and lonk roles; an
 GET    /api/links/ID                 one link with its metadata; owner, admin or reader
 POST   /api/links/ID/pointers        admin: a new link that takes over from a pointable one
 DELETE /api/links/ID                 204; owner or admin
+POST   /api/links/ID/disable         204; owner or admin: the link stops redirecting but is kept
+POST   /api/links/ID/enable          204; owner or admin (only an admin undoes an admin's disable)
 ```
 
 Each row is `{id, url, created_at, headers, owner_sub, owner_client}`.

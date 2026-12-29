@@ -136,6 +136,10 @@ pub struct ValidResp {
 pub struct StatusResp {
   pub id: String,
   pub url: String,
+  /// The link is switched off: the destination was still checked, but the
+  /// short link does not lead there.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub disabled: bool,
   pub alive: bool,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub http_status: Option<u16>,
@@ -186,6 +190,10 @@ pub struct LinkSummary {
   /// admins; absent for anyone else, and from a server too old to count.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub visits: Option<VisitCounts>,
+  /// The link has been switched off by its owner or an admin: it no longer
+  /// redirects, but is kept and can be switched back on.
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  pub disabled: bool,
 }
 
 /// How often a link has been followed. A visit is a `GET` of the short
@@ -257,6 +265,7 @@ mod tests {
       max_live_pointers: None,
       max_total_pointers: None,
       visits: None,
+      disabled: false,
     };
     let json = serde_json::to_string(&row).unwrap();
     assert!(!json.contains("owner"));
@@ -415,6 +424,7 @@ mod tests {
     let json = serde_json::to_string(&StatusResp {
       id: "a".into(),
       url: "https://e.com/".into(),
+      disabled: false,
       alive: false,
       http_status: None,
       error: Some("connect timeout".into()),

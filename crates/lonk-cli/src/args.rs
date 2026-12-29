@@ -186,6 +186,19 @@ pub enum Cmd {
     #[arg(value_name = "LINK", required = true)]
     targets: Vec<String>,
   },
+  /// Switch links off without deleting them: they stop redirecting but
+  /// keep everything else, and `lonk enable` brings them back
+  Disable {
+    /// Slugs or full short URLs
+    #[arg(value_name = "LINK", required = true)]
+    targets: Vec<String>,
+  },
+  /// Switch disabled links back on
+  Enable {
+    /// Slugs or full short URLs
+    #[arg(value_name = "LINK", required = true)]
+    targets: Vec<String>,
+  },
 }
 
 #[cfg(test)]
@@ -418,6 +431,10 @@ mod tests {
       other => panic!("expected rm, got {other:?}"),
     }
     assert!(Cli::try_parse_from(["lonk", "rm"]).is_err());
+    for verb in ["disable", "enable"] {
+      assert!(Cli::try_parse_from(["lonk", verb, "Ab3dEf9"]).is_ok());
+      assert!(Cli::try_parse_from(["lonk", verb]).is_err());
+    }
   }
 
   #[test]

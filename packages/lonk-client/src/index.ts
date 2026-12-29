@@ -115,6 +115,11 @@ export interface LinkSummary {
   max_total_pointers?: number;
   /** How often the link has been followed. Sent to its owner and to admins only. */
   visits?: VisitCounts;
+  /**
+   * Present and `true` if the link has been switched off: it does not
+   * redirect, but is kept and can be switched back on.
+   */
+  disabled?: boolean;
 }
 
 /**
@@ -242,6 +247,16 @@ export interface LonkClient {
   createPointer(id: string, req?: CreatePointerRequest): Promise<LinkResponse>;
   /** Delete one of the caller's links. Only on a server with auth on. */
   deleteLink(id: string): Promise<void>;
+  /**
+   * Switch one of the caller's links off without deleting it: it stops
+   * redirecting and keeps everything else. Only on a server with auth on.
+   */
+  disableLink(id: string): Promise<void>;
+  /**
+   * Switch a disabled link back on. Rejects with status 403 for an owner
+   * whose link an admin disabled.
+   */
+  enableLink(id: string): Promise<void>;
   /** How to log in to this server, or `null` if it has auth off. */
   authMetadata(): Promise<AuthMetadata | null>;
   /** `${base}/${id}` — the short link itself. */
@@ -315,6 +330,9 @@ export function createClient(baseUrl = '', options: ClientOptions = {}): LonkCli
       authed<LinkResponse>('POST', `${base}/api/links/${encodeURIComponent(id)}/pointers`, req),
     whoami: () => authed<Whoami>('GET', `${base}/api/whoami`),
     deleteLink: (id) => authed<void>('DELETE', `${base}/api/links/${encodeURIComponent(id)}`),
+    disableLink: (id) =>
+      authed<void>('POST', `${base}/api/links/${encodeURIComponent(id)}/disable`),
+    enableLink: (id) => authed<void>('POST', `${base}/api/links/${encodeURIComponent(id)}/enable`),
     authMetadata: async () => {
       try {
         return await request<AuthMetadata>(`${base}/.well-known/oauth-protected-resource`);

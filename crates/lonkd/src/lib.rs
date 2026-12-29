@@ -167,6 +167,8 @@ pub fn rocket_app_with(
         routes::auth_metadata,
         routes::follow_link,
         routes::peek_link,
+        routes::disable_link,
+        routes::enable_link,
         routes::qr_svg,
         routes::valid_url,
         routes::link_status,
